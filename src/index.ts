@@ -6,6 +6,9 @@ import { startTelegramBot } from "./telegram";
 async function main() {
 	const app = createApp();
 	const bindHost = process.env.BIND_HOST || "127.0.0.1";
+	if (!process.env.API_AUTH_TOKEN && process.env.PAPER_TRADE !== "true") {
+		console.warn("[copytrade] WARNING: API_AUTH_TOKEN not set — API is unauthenticated. Set it before exposing the port.");
+	}
 	const server = app.listen(PORT, bindHost, () => {
 		console.log(`[copytrade] Server listening on ${bindHost}:${PORT}`);
 	});

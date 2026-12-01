@@ -205,7 +205,8 @@ async function refreshEngine() {
 document.getElementById("btnToggleAutoSell").addEventListener("click", async () => {
 	const { policy } = await api("/api/autosell");
 	const sl = document.getElementById("autoSellStopLoss");
-	await api("/api/autosell", { method: "POST", body: JSON.stringify({ enabled: !policy.enabled, sellPercent: policy.sellPercent, sellAtMultiple: policy.sellAtMultiple, stopLossMultiple: sl ? Number(sl.value) : 0.5 }) });
+	const slVal = sl ? (sl.value.trim() === "" ? 0.5 : Number(sl.value)) : 0.5;
+	await api("/api/autosell", { method: "POST", body: JSON.stringify({ enabled: !policy.enabled, sellPercent: policy.sellPercent, sellAtMultiple: policy.sellAtMultiple, stopLossMultiple: slVal }) });
 	setTimeout(refreshEngine, 800);
 });
 

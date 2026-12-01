@@ -150,6 +150,8 @@ export interface PumpCurveInfo {
 	isSolQuote: boolean;
 	virtualTokenReserves: bigint;
 	virtualQuoteReserves: bigint;
+	realTokenReserves: bigint;
+	realQuoteReserves: bigint;
 }
 
 /**
@@ -180,6 +182,8 @@ export async function readBondingCurve(
 			quoteMint.equals(spl.NATIVE_MINT),
 		virtualTokenReserves: data.readBigUInt64LE(8),
 		virtualQuoteReserves: data.readBigUInt64LE(16),
+		realTokenReserves: data.readBigUInt64LE(24),
+		realQuoteReserves: data.readBigUInt64LE(32),
 	};
 }
 

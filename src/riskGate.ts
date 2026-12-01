@@ -62,10 +62,12 @@ export async function assessMint(mintStr: string): Promise<RiskAssessment> {
 				reasons.push("graduated to AMM (different risk profile)");
 				score -= 5;
 			}
-			// Thin curve: require at least ~0.5 SOL worth of reserves.
-			const solReserves = Number(curve.virtualQuoteReserves) / 1e9;
+			// Thin curve: require at least ~0.5 SOL of REAL reserves.
+			// Virtual reserves always include the initial 30 SOL, so they
+			// are not a meaningful depth indicator.
+			const solReserves = Number(curve.realQuoteReserves ?? 0n) / 1e9;
 			if (solReserves < 0.5) {
-				reasons.push(`thin curve (${solReserves.toFixed(2)} SOL)`);
+				reasons.push(`thin curve (${solReserves.toFixed(2)} SOL real)`);
 				score -= 25;
 			}
 			if (!curve.isSolQuote) {

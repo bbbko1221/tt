@@ -220,6 +220,7 @@ export async function executeCopyBuy(
 		return "skipped";
 	}
 	executionLocks.add(lockKey);
+	let keepLock = false;
 	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
 	if (!keypair) {
@@ -361,10 +362,14 @@ export async function executeCopyBuy(
 	}
 
 	const sent = await sendBundle([tx]);
+	if (sent) keepLock = true;
 	return sent ? "executed" : "failed";
 	} finally {
-		// Keep lock for 30s to prevent double-buy before landing
-		setTimeout(() => executionLocks.delete(lockKey), 30_000);
+		if (keepLock) {
+			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+		} else {
+			executionLocks.delete(lockKey);
+		}
 	}
 }
 
@@ -379,6 +384,7 @@ export async function executeCopySell(
 		return "skipped";
 	}
 	executionLocks.add(lockKey);
+	let keepLock = false;
 	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
 	if (!keypair) {
@@ -494,8 +500,13 @@ export async function executeCopySell(
 	}
 
 	const sent = await sendBundle([tx]);
+	if (sent) keepLock = true;
 	return sent ? "executed" : "failed";
 	} finally {
-		setTimeout(() => executionLocks.delete(lockKey), 30_000);
+		if (keepLock) {
+			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+		} else {
+			executionLocks.delete(lockKey);
+		}
 	}
 }

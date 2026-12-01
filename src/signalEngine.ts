@@ -375,12 +375,18 @@ async function pollMints(): Promise<void> {
 			let rateLimited = false;
 			let allOk = true;
 			const cursor = cursors[mint];
+			const isFirstPoll = !cursor;
 			for (const sig of signatures) {
 				if (sig === cursor) break;
 				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
 				try {
 					const signals = await processSignature(mint, creatorPubkey, sig);
-					for (const signal of signals) {
+					// On first poll (no cursor), skip sells to avoid replaying
+					// old creator sells that would dump copier positions.
+					const filtered = isFirstPoll
+						? signals.filter((s) => s.side !== "sell")
+						: signals;
+					for (const signal of filtered) {
 						pushSignal(signal);
 						for (const handler of handlers) handler(signal);
 					}

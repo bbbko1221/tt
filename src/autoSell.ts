@@ -41,6 +41,21 @@ function saveEntries(entries: Record<string, number>) {
 // entry price per mint in lamports-per-token (same unit as curve price)
 const entryPrices = loadEntries();
 const sellingInProgress = new Set<string>();
+const PARTIAL_FILE = path.join(__dirname, "data", "partialTaken.json");
+function loadPartial(): Set<string> {
+	try {
+		return new Set(JSON.parse(fs.readFileSync(PARTIAL_FILE, "utf-8")));
+	} catch {
+		return new Set();
+	}
+}
+function savePartial(s: Set<string>) {
+	try {
+		fs.mkdirSync(path.dirname(PARTIAL_FILE), { recursive: true });
+		fs.writeFileSync(PARTIAL_FILE, JSON.stringify([...s]));
+	} catch {}
+}
+const partialTaken = loadPartial();
 
 export function getAutoSellPolicy(): AutoSellPolicy {
 	return policy;
@@ -135,7 +150,7 @@ export async function runAutoSellOnce(): Promise<number> {
 					} else if (policy.sellAtMultiple > 0 && price >= entryPrice * policy.sellAtMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `price>=entry*${policy.sellAtMultiple}`;
-					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1) {
+					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1 && !partialTaken.has(`${copier.pubkey}:${mint}`)) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;
@@ -160,6 +175,10 @@ export async function runAutoSellOnce(): Promise<number> {
 						const result = await executeCopySell(signal, copier, amountToSell);
 						if (result === "executed") {
 							soldCount++;
+							if (reason.startsWith("takeProfit")) {
+								partialTaken.add(`${copier.pubkey}:${mint}`);
+								savePartial(partialTaken);
+							}
 							console.log(`[autoSell] Sold ${amountToSell} of ${mint} for ${copier.pubkey} (${reason}).`);
 						}
 					} finally {

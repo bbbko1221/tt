@@ -133,7 +133,7 @@ export function createApp(): any {
 			res.json({ ok: true, signal });
 			return;
 		}
-		updateSignalStatus(signature, "approved");
+		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		res.json({ ok: true, signal });
 	});
