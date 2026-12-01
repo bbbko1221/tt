@@ -5,31 +5,41 @@ import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyMan
 import { store } from "./store";
 import { fetchTokenInfo } from "./api";
 import { TradeSignal } from "./types";
+import { getMintTokenProgram } from "./pumpIx";
 
 export interface AutoSellPolicy {
 	enabled: boolean;
 	sellPercent: number;
-	// sell when price >= entryPrice * sellAtMultiple (0 = disabled)
 	sellAtMultiple: number;
+	stopLossMultiple: number; // sell if price <= entry * this (0 = disabled)
 }
 
 let policy: AutoSellPolicy = {
 	enabled: false,
 	sellPercent: 0.5,
 	sellAtMultiple: 0,
+	stopLossMultiple: 0,
 };
 let timer: any = null;
+// entry price per mint (set once, never overwritten)
 const entryPrices = new Map<string, number>();
+// per-copier-mint entry price (more accurate)
+const copierEntryPrices = new Map<string, number>();
+// guard against stacked sells
+const sellingInProgress = new Set<string>();
 
 export function getAutoSellPolicy(): AutoSellPolicy {
 	return policy;
 }
 
-export function setAutoSellPolicy(p: AutoSellPolicy): void {
-	policy = { enabled: p.enabled, sellPercent: p.sellPercent, sellAtMultiple: p.sellAtMultiple };
-	if (p.enabled) {
-		startAutoSell();
-	}
+export function setAutoSellPolicy(p: Partial<AutoSellPolicy>): void {
+	policy = {
+		enabled: p.enabled ?? policy.enabled,
+		sellPercent: p.sellPercent ?? policy.sellPercent,
+		sellAtMultiple: p.sellAtMultiple ?? policy.sellAtMultiple,
+		stopLossMultiple: p.stopLossMultiple ?? policy.stopLossMultiple,
+	};
+	if (p.enabled) startAutoSell();
 }
 
 export function startAutoSell(): boolean {
@@ -49,7 +59,8 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 	const keypair = getCopierKeypairByPubkey(copierPubkey);
 	if (!keypair) return 0;
 	const mintPk = new PublicKey(mint);
-	const ata = await spl.getAssociatedTokenAddress(mintPk, keypair.publicKey);
+	const tokenProgram = await getMintTokenProgram(connection, mintPk);
+	const ata = await spl.getAssociatedTokenAddress(mintPk, keypair.publicKey, true, tokenProgram);
 	try {
 		const balance = await connection.getTokenAccountBalance(ata);
 		return Number(balance.value.amount);
@@ -67,24 +78,42 @@ export async function runAutoSellOnce(): Promise<number> {
 		for (const mint of creator.mints) {
 			for (const copier of copiers) {
 				if (!copier.creators.includes(creator.pubkey)) continue;
+				const lockKey = `${copier.pubkey}:${mint}`;
+				if (sellingInProgress.has(lockKey)) continue;
+
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
 					if (balance <= 0) continue;
 
 					const tokenInfo = await fetchTokenInfo(mint);
 					const priceUsd = tokenInfo?.priceUsd ?? 0;
-					const entryPrice = entryPrices.get(mint) ?? priceUsd;
-					if (priceUsd > 0) entryPrices.set(mint, priceUsd);
+					if (priceUsd <= 0) continue;
 
+					// Set entry price ONCE (never overwrite)
+					const copierKey = `${copier.pubkey}:${mint}`;
+					if (!copierEntryPrices.has(copierKey)) {
+						copierEntryPrices.set(copierKey, priceUsd);
+					}
+					if (!entryPrices.has(mint)) {
+						entryPrices.set(mint, priceUsd);
+					}
+
+					const entryPrice = copierEntryPrices.get(copierKey)!;
 					let amountToSell: number | null = null;
 					let reason = "";
 
-					if (policy.sellAtMultiple > 0 && priceUsd > 0) {
-						if (priceUsd >= entryPrice * policy.sellAtMultiple) {
-							amountToSell = Math.floor(balance);
-							reason = `price>=entry*${policy.sellAtMultiple}`;
-						}
-					} else if (policy.enabled) {
+					// Stop-loss
+					if (policy.stopLossMultiple > 0 && priceUsd <= entryPrice * policy.stopLossMultiple) {
+						amountToSell = Math.floor(balance);
+						reason = `stopLoss<=entry*${policy.stopLossMultiple}`;
+					}
+					// Take-profit multiple
+					else if (policy.sellAtMultiple > 0 && priceUsd >= entryPrice * policy.sellAtMultiple) {
+						amountToSell = Math.floor(balance);
+						reason = `price>=entry*${policy.sellAtMultiple}`;
+					}
+					// Percentage sell
+					else if (policy.enabled) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;
@@ -94,22 +123,25 @@ export async function runAutoSellOnce(): Promise<number> {
 
 					if (amountToSell == null) continue;
 
-					const signal: TradeSignal = {
-						signature: `autosell-${copier.pubkey}-${mint}-${Date.now()}`,
-						creatorPubkey: creator.pubkey,
-						mint,
-						side: "sell",
-						tokenAmount: String(amountToSell),
-						solAmount: "0",
-						timestamp: Date.now(),
-						status: "approved",
-					};
-					const result = await executeCopySell(signal, copier, amountToSell);
-					if (result === "executed") {
-						soldCount++;
-						console.log(
-							`[autoSell] Sold ${amountToSell} of ${mint} for ${copier.pubkey} (${reason}).`,
-						);
+					sellingInProgress.add(lockKey);
+					try {
+						const signal: TradeSignal = {
+							signature: `autosell-${copier.pubkey}-${mint}-${Date.now()}`,
+							creatorPubkey: creator.pubkey,
+							mint,
+							side: "sell",
+							tokenAmount: String(amountToSell),
+							solAmount: "0",
+							timestamp: Date.now(),
+							status: "approved",
+						};
+						const result = await executeCopySell(signal, copier, amountToSell);
+						if (result === "executed") {
+							soldCount++;
+							console.log(`[autoSell] Sold ${amountToSell} of ${mint} for ${copier.pubkey} (${reason}).`);
+						}
+					} finally {
+						sellingInProgress.delete(lockKey);
 					}
 				} catch (e: any) {
 					console.warn("[autoSell] skip:", e?.message ?? e);

@@ -5,8 +5,9 @@ import { startTelegramBot } from "./telegram";
 
 async function main() {
 	const app = createApp();
-	const server = app.listen(PORT, () => {
-		console.log(`[copytrade] Server listening on port ${PORT}`);
+	const bindHost = process.env.BIND_HOST || "127.0.0.1";
+	const server = app.listen(PORT, bindHost, () => {
+		console.log(`[copytrade] Server listening on ${bindHost}:${PORT}`);
 	});
 	console.log("[copytrade] Pump.fun CopyTrade tool booting...");
 

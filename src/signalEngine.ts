@@ -5,6 +5,8 @@ import { fetchTransactionJson, RpcRateLimitError } from "./rpc";
 import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
 import { TRADE_EVENT_DISC, DISC } from "./pumpIx";
+import * as fs from "fs";
+import * as path from "path";
 
 export interface CopyTradeSignalHandler {
 	(signal: TradeSignal): void;
@@ -20,14 +22,38 @@ let timer: any = null;
 const handlers: CopyTradeSignalHandler[] = [];
 const processedSignatures = new Set<string>();
 const MAX_PROCESSED_SIGNATURES = 20000;
+const inFlight = new Set<string>(); // signatures currently being processed
 
-// Bounded dedupe set: drop the oldest entry once the cap is reached.
+// Re-entrance guard for polling
+let polling = false;
+
+// Persisted cursors per mint address (newest signature seen)
+const CURSOR_FILE = path.join(__dirname, "data", "signalCursors.json");
+function loadCursors(): Record<string, string> {
+	try {
+		return JSON.parse(fs.readFileSync(CURSOR_FILE, "utf-8"));
+	} catch {
+		return {};
+	}
+}
+function saveCursors(cursors: Record<string, string>) {
+	try {
+		fs.mkdirSync(path.dirname(CURSOR_FILE), { recursive: true });
+		fs.writeFileSync(CURSOR_FILE, JSON.stringify(cursors, null, 2));
+	} catch {}
+}
+
+// Max age for a buy signal to be considered actionable (ms)
+const MAX_SIGNAL_AGE_MS = 10_000;
+
+// Bounded dedupe set
 function markProcessed(signature: string): void {
 	processedSignatures.add(signature);
 	if (processedSignatures.size > MAX_PROCESSED_SIGNATURES) {
 		const oldest = processedSignatures.values().next().value;
 		if (oldest) processedSignatures.delete(oldest);
 	}
+	inFlight.delete(signature);
 }
 
 export function onCopyTradeSignal(handler: CopyTradeSignalHandler): () => void {
@@ -59,10 +85,8 @@ export function getTrackedMints(): TrackedMint[] {
 	return mints;
 }
 
-const wsSubs: number[] = [];
-
 export function startCopyTradeEngine(): boolean {
-	if (running) return false;
+	if (running) return false; // already running, don't reset
 	const mints = getTrackedMints();
 	if (mints.length === 0) {
 		console.log("[engine] No tracked mints. Add a creator + mint first.");
@@ -70,66 +94,21 @@ export function startCopyTradeEngine(): boolean {
 	}
 	running = true;
 	timer = setInterval(() => {
-		void pollMints(mints);
+		void pollMints();
 	}, pollIntervalMs);
 	// immediate first poll
-	void pollMints(mints);
-
-	// Optional real-time WebSocket monitoring (sub-second detection).
-	if (process.env.REALTIME_WS_ENABLED === "true") {
-		startRealtimeMonitor(mints);
-	}
+	void pollMints();
 	return true;
 }
 
 export function stopCopyTradeEngine(): void {
 	if (timer) clearInterval(timer);
 	timer = null;
-	for (const id of wsSubs) {
-		try {
-			connection.removeOnLogsListener(id);
-		} catch {}
-	}
-	wsSubs.length = 0;
 	running = false;
+	polling = false;
 }
 
-function startRealtimeMonitor(mints: TrackedMint[]) {
-	for (const { mint, creatorPubkey } of mints) {
-		try {
-			const { PublicKey } = require("@solana/web3.js");
-			const bondingCurve = PublicKey.findProgramAddressSync(
-				[Buffer.from("bonding-curve"), new PublicKey(mint).toBuffer()],
-				PUMP_PROGRAM,
-			)[0];
-			const id = connection.onLogs(
-				bondingCurve,
-				(logs) => {
-					if (logs.err) return;
-					void (async () => {
-						try {
-							const tx = await fetchTransactionJson(logs.signature);
-							if (!tx) return;
-							if (processedSignatures.has(logs.signature)) return;
-							const signals = await processSignature(mint, creatorPubkey, logs.signature);
-							markProcessed(logs.signature);
-							for (const signal of signals) {
-								pushSignal(signal);
-								for (const handler of handlers) handler(signal);
-							}
-						} catch {}
-					})();
-				},
-				"confirmed",
-			);
-			wsSubs.push(id);
-		} catch (e: any) {
-			console.warn("[realtime] subscribe failed:", e?.message);
-		}
-	}
-	console.log(`[realtime] Subscribed to ${wsSubs.length} bonding curves.`);
-}
-
+// ---------------- PDA helper ----------------
 function getBondingCurvePda(mint: string): PublicKey {
 	const [bondingCurve] = PublicKey.findProgramAddressSync(
 		[Buffer.from("bonding-curve"), new PublicKey(mint).toBytes()],
@@ -138,9 +117,7 @@ function getBondingCurvePda(mint: string): PublicKey {
 	return bondingCurve;
 }
 
-// Current pump.fun instruction discriminators (sha256("global:<ix>")[0..8]).
-// Covers every buy/sell variant the program now accepts (legacy, v2, v3,
-// exact-in, exact-quote-in) so routed / Token-2022 trades are still caught.
+// ---------------- Discriminator table ----------------
 const INSTRUCTION_LAYOUT: {
 	[hex: string]: { side: "buy" | "sell"; tokenOffset: number; solOffset: number };
 } = {
@@ -148,16 +125,8 @@ const INSTRUCTION_LAYOUT: {
 	[DISC.buyV2.toString("hex")]: { side: "buy", tokenOffset: 8, solOffset: 16 },
 	[DISC.buyV3.toString("hex")]: { side: "buy", tokenOffset: 8, solOffset: 16 },
 	[DISC.buyExactSolIn.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
-	[DISC.buyExactQuoteInV2.toString("hex")]: {
-		side: "buy",
-		tokenOffset: 16,
-		solOffset: 8,
-	},
-	[DISC.buyExactQuoteInV3.toString("hex")]: {
-		side: "buy",
-		tokenOffset: 16,
-		solOffset: 8,
-	},
+	[DISC.buyExactQuoteInV2.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
+	[DISC.buyExactQuoteInV3.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
 	[DISC.sell.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },
 	[DISC.sellV2.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },
 	[DISC.sellV3.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },
@@ -185,7 +154,6 @@ function decodePumpInstructionBuffer(
 	};
 }
 
-// Instruction data can be base58 ("json" encoding) or base64 ("jsonParsed").
 export function decodePumpInstruction(
 	data: string,
 ): { side: "buy" | "sell"; tokenAmount: string; solAmount: string } | null {
@@ -199,64 +167,12 @@ export function decodePumpInstruction(
 	return decodePumpInstructionBuffer(buf);
 }
 
-// ---------------- TradeEvent log decoding (primary, covers all variants) ----------------
-//
-// Anchor emits a `Program data: <base64>` log per CPI event. The pump program
-// emits `TradeEvent` for every buy/sell, including V3 and exact-in paths.
-// Layout (after 8-byte discriminator): mint(32), sol_amount(u64), token_amount(u64),
-// is_buy(bool), user(32) -> at least 89 bytes total.
-interface DecodedTradeEvent {
-	mint: string;
-	user: string;
-	creator: string;
-	isBuy: boolean;
-	tokenAmount: string;
-	solAmount: string;
-}
-
-export function decodeTradeEvents(tx: any): DecodedTradeEvent[] {
-	const out: DecodedTradeEvent[] = [];
-	const logs: string[] = tx?.meta?.logMessages ?? [];
-	for (const log of logs) {
-		if (typeof log !== "string" || !log.startsWith("Program data: ")) continue;
-		let buf: Buffer;
-		try {
-			buf = Buffer.from(
-				log.slice("Program data: ".length).trim(),
-				"base64",
-			);
-		} catch {
-			continue;
-		}
-		if (buf.length < 89) continue;
-		if (!buf.subarray(0, 8).equals(TRADE_EVENT_DISC)) continue;
-		try {
-			out.push({
-				mint: new PublicKey(buf.subarray(8, 40)).toBase58(),
-				solAmount: buf.readBigUInt64LE(40).toString(),
-				tokenAmount: buf.readBigUInt64LE(48).toString(),
-				isBuy: buf[56] !== 0,
-				user: new PublicKey(buf.subarray(57, 89)).toBase58(),
-				creator: buf.length >= 209
-					? new PublicKey(buf.subarray(177, 209)).toBase58()
-					: "",
-			});
-		} catch {
-			continue;
-		}
-	}
-	return out;
-}
-
 export interface DecodedInstruction {
 	programId: string;
 	accounts: string[];
 	data: string;
 }
 
-// Normalize top-level + inner instructions to { programId, accounts[], data }.
-// Works with the "json" encoding: web3.js returns accountKeys as PublicKey
-// objects and instructions carry numeric indexes (programIdIndex / accounts).
 export function collectInstructions(tx: any): DecodedInstruction[] {
 	const message = tx?.transaction?.message;
 	const keys: string[] = (message?.accountKeys ?? []).map((k: any) => {
@@ -295,96 +211,188 @@ export function collectInstructions(tx: any): DecodedInstruction[] {
 	return out;
 }
 
+// ---------------- TradeEvent log decoding ----------------
+interface DecodedTradeEvent {
+	mint: string;
+	user: string;
+	creator: string;
+	isBuy: boolean;
+	tokenAmount: string;
+	solAmount: string;
+	blockTime: number;
+}
+
+export function decodeTradeEvents(tx: any): DecodedTradeEvent[] {
+	const out: DecodedTradeEvent[] = [];
+	const logs: string[] = tx?.meta?.logMessages ?? [];
+	for (const log of logs) {
+		if (typeof log !== "string" || !log.startsWith("Program data: ")) continue;
+		let buf: Buffer;
+		try {
+			buf = Buffer.from(log.slice("Program data: ".length).trim(), "base64");
+		} catch {
+			continue;
+		}
+		if (buf.length < 89) continue;
+		if (!buf.subarray(0, 8).equals(TRADE_EVENT_DISC)) continue;
+		try {
+			out.push({
+				mint: new PublicKey(buf.subarray(8, 40)).toBase58(),
+				solAmount: buf.readBigUInt64LE(40).toString(),
+				tokenAmount: buf.readBigUInt64LE(48).toString(),
+				isBuy: buf[56] !== 0,
+				user: new PublicKey(buf.subarray(57, 89)).toBase58(),
+				creator: buf.length >= 209
+					? new PublicKey(buf.subarray(177, 209)).toBase58()
+					: "",
+				blockTime: tx.blockTime ?? 0,
+			});
+		} catch {
+			continue;
+		}
+	}
+	return out;
+}
+
+// ---------------- processSignature ----------------
 async function processSignature(
 	mint: string,
 	creatorPubkey: string,
 	signature: string,
 ): Promise<TradeSignal[]> {
-	const tx = await fetchTransactionJson(signature);
-	if (!tx) return [];
-	const out: TradeSignal[] = [];
-	const seen = new Set<string>();
-	const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string) => {
-		const key = `${side}:${tokenAmount}:${solAmount}`;
-		if (seen.has(key)) return;
-		seen.add(key);
-		out.push({
-			signature,
-			creatorPubkey,
-			mint,
-			side,
-			tokenAmount,
-			solAmount,
-			timestamp: Date.now(),
-			status: "pending_approval",
-		});
-	};
-
-	// Primary: TradeEvent logs (covers buy/sell v3, exact-in and routed trades).
-	for (const ev of decodeTradeEvents(tx)) {
-		if (ev.mint !== mint) continue;
-		if (ev.user !== creatorPubkey) continue;
-		push(ev.isBuy ? "buy" : "sell", ev.tokenAmount, ev.solAmount);
+	// Dedup: if already in flight or processed, skip
+	if (inFlight.has(signature) || processedSignatures.has(signature)) {
+		return [];
 	}
-	if (out.length > 0) return out;
+	inFlight.add(signature);
 
-	// Fallback: instruction data (older txs without event logs).
-	for (const ix of collectInstructions(tx)) {
-		if (ix.programId !== PUMP_PROGRAM.toBase58()) continue;
-		if (!ix.accounts.includes(creatorPubkey)) continue;
-		const decoded = decodePumpInstruction(ix.data);
-		if (!decoded) continue;
-		push(decoded.side, decoded.tokenAmount, decoded.solAmount);
+	try {
+		const tx = await fetchTransactionJson(signature);
+		if (!tx) {
+			// Don't mark processed — retry next poll
+			inFlight.delete(signature);
+			return [];
+		}
+
+		// Check for failed transaction
+		if (tx.meta?.err) {
+			markProcessed(signature);
+			return [];
+		}
+
+		const out: TradeSignal[] = [];
+		const seen = new Set<string>();
+		const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string, blockTime: number) => {
+			// Reject stale buy signals (replay protection)
+			if (side === "buy" && blockTime > 0) {
+				const ageMs = Date.now() - blockTime * 1000;
+				if (ageMs > MAX_SIGNAL_AGE_MS) {
+					return; // too old, skip
+				}
+			}
+			const key = `${side}:${tokenAmount}:${solAmount}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+			out.push({
+				signature,
+				creatorPubkey,
+				mint,
+				side,
+				tokenAmount,
+				solAmount,
+				timestamp: blockTime > 0 ? blockTime * 1000 : Date.now(),
+				status: "pending_approval",
+			});
+		};
+
+		// Primary: TradeEvent logs
+		for (const ev of decodeTradeEvents(tx)) {
+			if (ev.mint !== mint) continue;
+			if (ev.user !== creatorPubkey) continue;
+			push(ev.isBuy ? "buy" : "sell", ev.tokenAmount, ev.solAmount, ev.blockTime);
+		}
+		if (out.length > 0) {
+			markProcessed(signature);
+			return out;
+		}
+
+		// Fallback: instruction data
+		for (const ix of collectInstructions(tx)) {
+			if (ix.programId !== PUMP_PROGRAM.toBase58()) continue;
+			if (!ix.accounts.includes(creatorPubkey)) continue;
+			const decoded = decodePumpInstruction(ix.data);
+			if (!decoded) continue;
+			push(decoded.side, decoded.tokenAmount, decoded.solAmount, tx.blockTime ?? 0);
+		}
+
+		markProcessed(signature);
+		return out;
+	} catch (e: any) {
+		inFlight.delete(signature);
+		if (e instanceof RpcRateLimitError) {
+			throw e; // propagate for retry handling
+		}
+		console.warn(`[signalEngine] Error processing ${signature.slice(0, 10)}:`, e?.message ?? e);
+		return [];
 	}
-	return out;
 }
 
-async function pollMints(mints: TrackedMint[]): Promise<void> {
-	for (const { mint, creatorPubkey } of mints) {
-		let signatures: string[];
-		try {
-			const pda = getBondingCurvePda(mint);
-			// Always re-scan the latest signatures and dedupe locally: failed
-			// inspections are retried on the next poll instead of being lost.
-			const sigs =
-				(await connection.getSignaturesForAddress(pda, { limit: 50 })) ?? [];
-			signatures = sigs
-				.map((s: any) => s.signature)
-				.filter((s: string) => !!s);
-		} catch (e: any) {
-			console.error(
-				"[engine] Failed to list signatures for",
-				mint.slice(0, 10),
-				e?.message ?? e,
-			);
-			continue;
+// ---------------- pollMints ----------------
+async function pollMints(): Promise<void> {
+	if (polling) return; // re-entrance guard
+	polling = true;
+
+	try {
+		// Dynamic reload of mints each cycle
+		const mints = getTrackedMints();
+		if (mints.length === 0) {
+			polling = false;
+			return;
 		}
 
-		let rateLimited = false;
-		for (const sig of signatures) {
-			if (processedSignatures.has(sig)) continue;
+		const cursors = loadCursors();
+
+		for (const { mint, creatorPubkey } of mints) {
+			let signatures: string[];
 			try {
-				const signals = await processSignature(mint, creatorPubkey, sig);
-				markProcessed(sig);
-				for (const signal of signals) {
-					pushSignal(signal);
-					for (const handler of handlers) handler(signal);
-				}
+				const pda = getBondingCurvePda(mint);
+				const sigs = (await connection.getSignaturesForAddress(pda, { limit: 50 })) ?? [];
+				signatures = sigs.map((s: any) => s.signature).filter((s: string) => !!s);
 			} catch (e: any) {
 				if (e instanceof RpcRateLimitError) {
-					console.warn(
-						"[engine] RPC rate limit reached; retrying on next poll.",
-					);
-					rateLimited = true;
-					break;
+					console.warn("[engine] RPC rate limit; backing off.");
+					await new Promise((r) => setTimeout(r, e.retryAfterMs || 2000));
+					continue;
 				}
-				// Transient failure: leave it unprocessed so it is retried.
-				console.warn(
-					`[engine] Failed to inspect ${sig.slice(0, 10)}...:`,
-					e?.message ?? e,
-				);
+				console.error("[engine] Failed to list signatures for", mint.slice(0, 10), e?.message ?? e);
+				continue;
 			}
+
+			let rateLimited = false;
+			for (const sig of signatures) {
+				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
+				try {
+					const signals = await processSignature(mint, creatorPubkey, sig);
+					for (const signal of signals) {
+						pushSignal(signal);
+						for (const handler of handlers) handler(signal);
+					}
+					// Update cursor
+					cursors[mint] = sig;
+					saveCursors(cursors);
+				} catch (e: any) {
+					if (e instanceof RpcRateLimitError) {
+						console.warn("[engine] RPC rate limit; backing off.");
+						await new Promise((r) => setTimeout(r, e.retryAfterMs || 2000));
+						rateLimited = true;
+						break;
+					}
+					console.warn(`[engine] Failed to inspect ${sig.slice(0, 10)}...:`, e?.message ?? e);
+				}
+			}
+			if (rateLimited) break;
 		}
-		if (rateLimited) break;
+	} finally {
+		polling = false;
 	}
 }

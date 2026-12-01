@@ -40,8 +40,13 @@ class CopyTradeEngine {
 	}
 
 	start(): boolean {
-		this.running = startCopyTradeEngine();
-		console.log(`[engine] Copy trade engine ${this.running ? "started" : "failed to start"}.`);
+		if (this.running) {
+			console.log("[engine] Copy trade engine already running.");
+			return true;
+		}
+		const started = startCopyTradeEngine();
+		this.running = started;
+		console.log(`[engine] Copy trade engine ${started ? "started" : "failed to start"}.`);
 		if (this.running) {
 			this.unsubscribe = onCopyTradeSignal(async (signal) => {
 				if (this.requireManualApproval && signal.status !== "approved") {
@@ -90,8 +95,8 @@ class CopyTradeEngine {
 		const isBigWalletSell =
 			signal.side === "sell" && bigWalletSet.has(signal.creatorPubkey);
 
-		// Risk gate (on-chain checks: mint/freeze authority, holders, curve depth).
-		if (process.env.RISK_GATE_ENABLED === "true") {
+		// Risk gate (on-chain checks) — only on buys, never block sells.
+		if (process.env.RISK_GATE_ENABLED === "true" && signal.side === "buy") {
 			try {
 				const risk = await assessMint(signal.mint);
 				console.log(
@@ -106,29 +111,30 @@ class CopyTradeEngine {
 			}
 		}
 
-		// AI analysis gate (optional, env AI_ANALYSIS_ENABLED).
 		const creator = store
 			.loadCreators()
 			.find((c) => c.pubkey === signal.creatorPubkey);
 		let sizingMultiplier = 1;
-		let aiFollow = true;
-		try {
-			const decision = await analyzeSignal(signal, creator);
-			aiFollow = decision.follow;
-			sizingMultiplier = decision.sizingMultiplier;
-			console.log(
-				`[engine] AI decision for ${signal.signature.slice(0, 10)}: follow=${decision.follow} conf=${decision.confidence} risk=${decision.risk} mult=${decision.sizingMultiplier} — ${decision.reasoning}`,
-			);
-		} catch (e: any) {
-			console.warn("[engine] AI analysis error:", e?.message ?? e);
-		}
 
-		if (!aiFollow) {
-			console.log(
-				`[engine] AI skipped signal ${signal.signature.slice(0, 10)}.`,
-			);
-			updateSignalStatus(signal.signature, "failed");
-			return;
+		// AI gate only on buys. On sells, always follow (exit must not be blocked).
+		if (process.env.AI_ANALYSIS_ENABLED === "true" && signal.side === "buy") {
+			try {
+				const decision = await analyzeSignal(signal, creator);
+				if (!decision.follow) {
+					console.log(`[engine] AI skipped buy ${signal.signature.slice(0, 10)}: ${decision.reasoning}`);
+					updateSignalStatus(signal.signature, "failed");
+					return;
+				}
+				sizingMultiplier = decision.sizingMultiplier;
+				console.log(
+					`[engine] AI decision: follow=${decision.follow} conf=${decision.confidence} risk=${decision.risk} mult=${decision.sizingMultiplier}`,
+				);
+			} catch (e: any) {
+				// Fail-closed on buys when AI is enabled but errors
+				console.warn("[engine] AI analysis error (fail-closed):", e?.message ?? e);
+				updateSignalStatus(signal.signature, "failed");
+				return;
+			}
 		}
 
 		const targets = copiers.filter((c) => {

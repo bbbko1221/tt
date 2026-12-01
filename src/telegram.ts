@@ -101,6 +101,12 @@ async function poll() {
 				offset = u.update_id + 1;
 				const msg = u.message;
 				if (!msg || !msg.text) continue;
+				// Allowlist check
+				const allowed = process.env.TELEGRAM_ALLOWED_CHAT_IDS;
+				if (allowed) {
+					const ids = allowed.split(",").map((s) => s.trim());
+					if (!ids.includes(String(msg.chat.id))) continue;
+				}
 				const reply = await handleCommand(msg.text);
 				await sendMessage(msg.chat.id, reply);
 			}

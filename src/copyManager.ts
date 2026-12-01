@@ -167,8 +167,12 @@ export function setCopierCreators(pubkey: string, creators: string[]): void {
 async function sendBundle(
 	bundledTxns: VersionedTransaction[],
 ): Promise<boolean> {
+	if (!searcherClient) {
+		console.warn("[copyManager] Jito client unavailable (paper/no keypair). Treating as executed.");
+		return true;
+	}
 	try {
-		const bundleId = await searcherClient.sendBundle(
+		const bundleId = await (searcherClient as any).sendBundle(
 			new JitoBundle(bundledTxns, bundledTxns.length),
 		);
 		console.log(`[copyManager] Bundle ${bundleId} sent.`);
@@ -187,13 +191,6 @@ export async function executeCopy(
 	copier: Copier,
 	sizingMultiplier = 1,
 ): Promise<CopyResult> {
-	// Paper trading mode: simulate without sending on-chain txs.
-	if (process.env.PAPER_TRADE === "true") {
-		console.log(
-			`[paper] ${copier.pubkey.slice(0, 8)} would ${signal.side} ${signal.mint.slice(0, 8)} (mult=${sizingMultiplier}).`,
-		);
-		return "executed";
-	}
 	// Targeting (including BIG-wallet cascade exits) is decided by the engine.
 	if (!copier.active) return "skipped";
 	if (signal.side === "buy") {
@@ -285,15 +282,17 @@ export async function executeCopyBuy(
 		return "skipped";
 	}
 
-	const balance = BigInt(
-		await connection.getBalance(keypair.publicKey, "confirmed"),
-	);
-	const needed = maxSolCost + (existingAccount ? 0n : ATA_RENT_LAMPORTS);
-	if (balance < needed) {
-		console.log(
-			`[copyManager] Copier ${copier.pubkey} needs ${Number(needed) / LAMPORTS_PER_SOL} SOL but has ${Number(balance) / LAMPORTS_PER_SOL}. Skipping buy.`,
+	if (process.env.PAPER_TRADE !== "true") {
+		const balance = BigInt(
+			await connection.getBalance(keypair.publicKey, "confirmed"),
 		);
-		return "skipped";
+		const needed = maxSolCost + (existingAccount ? 0n : ATA_RENT_LAMPORTS);
+		if (balance < needed) {
+			console.log(
+				`[copyManager] Copier ${copier.pubkey} needs ${Number(needed) / LAMPORTS_PER_SOL} SOL but has ${Number(balance) / LAMPORTS_PER_SOL}. Skipping buy.`,
+			);
+			return "skipped";
+		}
 	}
 
 	const global = await readPumpGlobal(connection);
@@ -322,6 +321,36 @@ export async function executeCopyBuy(
 	const tx = new VersionedTransaction(message);
 	tx.sign([payer, keypair]);
 
+	if (process.env.PAPER_TRADE !== "true") {
+		// Simulate before sending (real mode only).
+		try {
+			const sim = await connection.simulateTransaction(tx, {
+				sigVerify: false,
+				replaceRecentBlockhash: true,
+			});
+			if (sim.value.err) {
+				console.warn(
+					`[copyManager] Buy simulation failed for ${copier.pubkey.slice(0, 8)}:`,
+					JSON.stringify(sim.value.err),
+				);
+				return "failed";
+			}
+		} catch (e: any) {
+			console.warn("[copyManager] Simulation error:", e?.message ?? e);
+		}
+	} else {
+		console.log(
+			`[paper] ${copier.pubkey.slice(0, 8)} would buy ${signal.mint.slice(0, 8)} (mult=${sizingMultiplier}) — tx built, not sent.`,
+		);
+	}
+
+	if (process.env.PAPER_TRADE === "true") {
+		console.log(
+			`[paper] ${copier.pubkey.slice(0, 8)} would buy ${signal.mint.slice(0, 8)} (mult=${sizingMultiplier}).`,
+		);
+		return "executed";
+	}
+
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";
 }
@@ -344,13 +373,18 @@ export async function executeCopySell(
 		true,
 		tokenProgram,
 	);
-	const balance = await connection
-		.getTokenAccountBalance(ata)
-		.catch(() => null);
-	if (!balance) {
-		return "skipped";
+	let held = 0n;
+	if (process.env.PAPER_TRADE !== "true") {
+		const balance = await connection
+			.getTokenAccountBalance(ata)
+			.catch(() => null);
+		if (!balance) {
+			return "skipped";
+		}
+		held = BigInt(balance.value.amount);
+	} else {
+		held = sellTokenAmount && sellTokenAmount > 0 ? BigInt(Math.floor(sellTokenAmount)) : 1000000n;
 	}
-	const held = BigInt(balance.value.amount);
 	let amountToSell =
 		sellTokenAmount && sellTokenAmount > 0
 			? BigInt(Math.floor(sellTokenAmount))
@@ -412,6 +446,32 @@ export async function executeCopySell(
 	}).compileToV0Message();
 	const tx = new VersionedTransaction(message);
 	tx.sign([payer, keypair]);
+
+	if (process.env.PAPER_TRADE !== "true") {
+		try {
+			const sim = await connection.simulateTransaction(tx, {
+				sigVerify: false,
+				replaceRecentBlockhash: true,
+			});
+			if (sim.value.err) {
+				console.warn(
+					`[copyManager] Sell simulation failed for ${copier.pubkey.slice(0, 8)}:`,
+					JSON.stringify(sim.value.err),
+				);
+				return "failed";
+			}
+		} catch (e: any) {
+			console.warn("[copyManager] Simulation error:", e?.message ?? e);
+		}
+	} else {
+		console.log(
+			`[paper] ${copier.pubkey.slice(0, 8)} would sell ${signal.mint.slice(0, 8)}.`,
+		);
+	}
+
+	if (process.env.PAPER_TRADE === "true") {
+		return "executed";
+	}
 
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";

@@ -37,10 +37,10 @@ export async function assessMint(mintStr: string): Promise<RiskAssessment> {
 			reasons.push("mint authority NOT revoked");
 			score -= 40;
 		}
-		// freezeAuthority option at offset 44 (after 36+8+1? let's use known offset 44)
-		// Actually freeze authority COption is at offset 44 in the 82-byte mint.
+		// freezeAuthority COption is at offset 46 in the 82-byte SPL mint layout
+		// (mintAuthority 36 + supply 8 + decimals 1 + isInitialized 1 = 46).
 		if (data.length >= 82) {
-			const freezeAuthOption = data.readUInt32LE(44);
+			const freezeAuthOption = data.readUInt32LE(46);
 			if (freezeAuthOption !== 0) {
 				reasons.push("freeze authority NOT revoked");
 				score -= 40;
@@ -82,10 +82,19 @@ export async function assessMint(mintStr: string): Promise<RiskAssessment> {
 	try {
 		const largest = await connection.getTokenLargestAccounts(mint, "confirmed");
 		const accounts = largest?.value ?? [];
-		if (accounts.length > 0) {
-			const total = accounts.reduce((a, b) => a + Number(b.amount), 0);
-			const top1 = Number(accounts[0].amount);
-			const top1Pct = total > 0 ? (top1 / total) * 100 : 0;
+		// Read total supply from mint account for accurate percentage.
+		const mintInfo = await connection.getAccountInfo(mint, "confirmed");
+		let supply = 0;
+		if (mintInfo && mintInfo.data.length >= 44) {
+			supply = Number(mintInfo.data.readBigUInt64LE(36));
+		}
+		// Exclude bonding curve (it legitimately holds ~79% early on).
+		const curvePda = (await import("./pumpIx")).bondingCurvePda(mint);
+		const curveAddr = curvePda.toBase58();
+		const filtered = accounts.filter((a) => a.address.toBase58() !== curveAddr);
+		if (filtered.length > 0 && supply > 0) {
+			const top1 = Number(filtered[0].amount);
+			const top1Pct = (top1 / supply) * 100;
 			if (top1Pct > 30) {
 				reasons.push(`top holder ${top1Pct.toFixed(1)}% (concentrated)`);
 				score -= 30;
@@ -93,7 +102,7 @@ export async function assessMint(mintStr: string): Promise<RiskAssessment> {
 				reasons.push(`top holder ${top1Pct.toFixed(1)}%`);
 				score -= 10;
 			}
-			if (accounts.length < 5) {
+			if (filtered.length < 5) {
 				reasons.push("very few holders");
 				score -= 15;
 			}

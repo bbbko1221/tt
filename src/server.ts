@@ -26,6 +26,23 @@ export function createApp(): any {
 	app.use(express.json());
 	app.use(express.urlencoded({ extended: false }));
 
+	// Bearer token auth on all /api/* routes except health and webhook.
+	const authToken = process.env.API_AUTH_TOKEN;
+	if (authToken) {
+		app.use("/api", (req: Request, res: Response, next: any) => {
+			if (req.path === "/health" || req.path === "/whatsapp/webhook") {
+				return next();
+			}
+			const header = req.headers.authorization || "";
+			const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+			if (token !== authToken) {
+				res.status(401).json({ ok: false, error: "unauthorized" });
+				return;
+			}
+			next();
+		});
+	}
+
 	if (isTwilioConfigured()) {
 		setWhatsAppAlertSender(sendWhatsAppViaTwilio);
 	}
@@ -195,6 +212,10 @@ export function createApp(): any {
 			res.status(404).json({ ok: false });
 			return;
 		}
+		if (signal.status === "executed" || signal.status === "failed") {
+			res.status(409).json({ ok: false, error: "signal already processed" });
+			return;
+		}
 		await engine.processSignal(signal);
 		res.json({ ok: true, signal });
 	});
@@ -208,6 +229,24 @@ export function createApp(): any {
 	// Twilio WhatsApp inbound webhook (application/x-www-form-urlencoded).
 	// Configure this URL in Twilio: https://<host>/api/whatsapp/webhook
 	app.post("/api/whatsapp/webhook", async (req: Request, res: Response) => {
+		// Verify Twilio signature if auth token is configured.
+		const twilioToken = process.env.TWILIO_AUTH_TOKEN;
+		if (twilioToken) {
+			const sig = req.headers["x-twilio-signature"] as string;
+			const url = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+			const params = req.body || {};
+			const sortedKeys = Object.keys(params).sort();
+			let data = url;
+			for (const key of sortedKeys) {
+				data += key + params[key];
+			}
+			const crypto = require("crypto");
+			const expected = crypto.createHmac("sha1", twilioToken).update(data).digest("base64");
+			if (sig !== expected) {
+				res.status(403).send("forbidden");
+				return;
+			}
+		}
 		const body = req.body ?? {};
 		const message = String(body.Body ?? body.message ?? "");
 		const result = await handleWhatsAppCommand(message);
