@@ -5,26 +5,42 @@ import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyMan
 import { store } from "./store";
 import { fetchTokenInfo } from "./api";
 import { TradeSignal } from "./types";
-import { getMintTokenProgram } from "./pumpIx";
+import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
+import * as fs from "fs";
+import * as path from "path";
 
 export interface AutoSellPolicy {
 	enabled: boolean;
-	sellPercent: number;
-	sellAtMultiple: number;
-	stopLossMultiple: number; // sell if price <= entry * this (0 = disabled)
+	sellPercent: number; // 0 = disabled; >0 = sell this % on take-profit
+	sellAtMultiple: number; // 0 = disabled; >0 = sell all when price >= entry * this
+	stopLossMultiple: number; // 0 = disabled; >0 = sell all when price <= entry * this
 }
 
 let policy: AutoSellPolicy = {
 	enabled: false,
-	sellPercent: 0.5,
-	sellAtMultiple: 0,
-	stopLossMultiple: 0,
+	sellPercent: 0,
+	sellAtMultiple: 2,
+	stopLossMultiple: 0.5,
 };
 let timer: any = null;
-// entry price per mint (set once, never overwritten)
-const entryPrices = new Map<string, number>();
-// per-copier-mint entry price (more accurate)
-const copierEntryPrices = new Map<string, number>();
+const ENTRY_FILE = path.join(__dirname, "data", "entryPrices.json");
+
+function loadEntries(): Record<string, number> {
+	try {
+		return JSON.parse(fs.readFileSync(ENTRY_FILE, "utf-8"));
+	} catch {
+		return {};
+	}
+}
+function saveEntries(entries: Record<string, number>) {
+	try {
+		fs.mkdirSync(path.dirname(ENTRY_FILE), { recursive: true });
+		fs.writeFileSync(ENTRY_FILE, JSON.stringify(entries, null, 2));
+	} catch {}
+}
+
+// entry price per mint (persisted)
+const entryPrices = loadEntries();
 // guard against stacked sells
 const sellingInProgress = new Set<string>();
 
@@ -55,6 +71,14 @@ export function stopAutoSell(): void {
 	timer = null;
 }
 
+// Record real entry price at buy time (called by engine on successful buy)
+export function recordBuyEntry(mint: string, entryPriceUsd: number) {
+	if (entryPriceUsd > 0 && !entryPrices[mint]) {
+		entryPrices[mint] = entryPriceUsd;
+		saveEntries(entryPrices);
+	}
+}
+
 async function getTokenBalance(copierPubkey: string, mint: string): Promise<number> {
 	const keypair = getCopierKeypairByPubkey(copierPubkey);
 	if (!keypair) return 0;
@@ -69,6 +93,19 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 	}
 }
 
+async function getPriceUsd(mint: string): Promise<number> {
+	const info = await fetchTokenInfo(mint);
+	if (info?.priceUsd && info.priceUsd > 0) return info.priceUsd;
+	// Fallback: compute from bonding curve reserves
+	try {
+		const curve = await readBondingCurve(connection, new PublicKey(mint));
+		if (curve && curve.virtualTokenReserves > 0n) {
+			return Number(curve.virtualQuoteReserves) / Number(curve.virtualTokenReserves);
+		}
+	} catch {}
+	return 0;
+}
+
 export async function runAutoSellOnce(): Promise<number> {
 	const copiers = getCopiers().filter((c) => c.active);
 	const creators = store.loadCreators();
@@ -76,6 +113,12 @@ export async function runAutoSellOnce(): Promise<number> {
 
 	for (const creator of creators) {
 		for (const mint of creator.mints) {
+			const entryPrice = entryPrices[mint];
+			if (!entryPrice || entryPrice <= 0) continue; // no entry recorded → skip
+
+			const priceUsd = await getPriceUsd(mint);
+			if (priceUsd <= 0) continue;
+
 			for (const copier of copiers) {
 				if (!copier.creators.includes(creator.pubkey)) continue;
 				const lockKey = `${copier.pubkey}:${mint}`;
@@ -85,20 +128,6 @@ export async function runAutoSellOnce(): Promise<number> {
 					const balance = await getTokenBalance(copier.pubkey, mint);
 					if (balance <= 0) continue;
 
-					const tokenInfo = await fetchTokenInfo(mint);
-					const priceUsd = tokenInfo?.priceUsd ?? 0;
-					if (priceUsd <= 0) continue;
-
-					// Set entry price ONCE (never overwrite)
-					const copierKey = `${copier.pubkey}:${mint}`;
-					if (!copierEntryPrices.has(copierKey)) {
-						copierEntryPrices.set(copierKey, priceUsd);
-					}
-					if (!entryPrices.has(mint)) {
-						entryPrices.set(mint, priceUsd);
-					}
-
-					const entryPrice = copierEntryPrices.get(copierKey)!;
 					let amountToSell: number | null = null;
 					let reason = "";
 
@@ -107,17 +136,17 @@ export async function runAutoSellOnce(): Promise<number> {
 						amountToSell = Math.floor(balance);
 						reason = `stopLoss<=entry*${policy.stopLossMultiple}`;
 					}
-					// Take-profit multiple
+					// Take-profit (full exit)
 					else if (policy.sellAtMultiple > 0 && priceUsd >= entryPrice * policy.sellAtMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `price>=entry*${policy.sellAtMultiple}`;
 					}
-					// Percentage sell
-					else if (policy.enabled) {
+					// Partial take-profit
+					else if (policy.enabled && policy.sellPercent > 0 && priceUsd >= entryPrice * 1.1) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;
-							reason = `sellPercent=${policy.sellPercent}`;
+							reason = `takeProfit ${policy.sellPercent * 100}%`;
 						}
 					}
 

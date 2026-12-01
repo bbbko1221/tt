@@ -165,7 +165,10 @@ const API = "";
 let copiersCache = [];
 
 async function api(path, opts = {}) {
-	const res = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts });
+	const token = localStorage.getItem("apiToken") || "";
+	const headers = { "Content-Type": "application/json" };
+	if (token) headers["Authorization"] = "Bearer " + token;
+	const res = await fetch(API + path, { headers, ...opts });
 	if (!res.ok) throw new Error(path + " -> " + res.status);
 	return res.json();
 }

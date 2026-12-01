@@ -23,6 +23,7 @@ import { TradeSignal } from "./types";
 
 export function createApp(): any {
 	const app = express();
+	app.set("trust proxy", 1);
 	app.use(express.json());
 	app.use(express.urlencoded({ extended: false }));
 
@@ -212,10 +213,11 @@ export function createApp(): any {
 			res.status(404).json({ ok: false });
 			return;
 		}
-		if (signal.status === "executed" || signal.status === "failed") {
+		if (signal.status === "executed" || signal.status === "failed" || signal.status === "processing") {
 			res.status(409).json({ ok: false, error: "signal already processed" });
 			return;
 		}
+		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		res.json({ ok: true, signal });
 	});
@@ -232,8 +234,11 @@ export function createApp(): any {
 		// Verify Twilio signature if auth token is configured.
 		const twilioToken = process.env.TWILIO_AUTH_TOKEN;
 		if (twilioToken) {
-			const sig = req.headers["x-twilio-signature"] as string;
-			const url = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+			const sig = (req.headers["x-twilio-signature"] as string) || "";
+			// Use x-forwarded-proto/host if behind a proxy (trust proxy).
+			const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol;
+			const host = (req.headers["x-forwarded-host"] as string) || req.get("host");
+			const url = `${proto}://${host}${req.originalUrl}`;
 			const params = req.body || {};
 			const sortedKeys = Object.keys(params).sort();
 			let data = url;
@@ -242,7 +247,9 @@ export function createApp(): any {
 			}
 			const crypto = require("crypto");
 			const expected = crypto.createHmac("sha1", twilioToken).update(data).digest("base64");
-			if (sig !== expected) {
+			const sigBuf = Buffer.from(sig);
+			const expBuf = Buffer.from(expected);
+			if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
 				res.status(403).send("forbidden");
 				return;
 			}

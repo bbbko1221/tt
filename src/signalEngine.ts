@@ -283,12 +283,14 @@ async function processSignature(
 		const out: TradeSignal[] = [];
 		const seen = new Set<string>();
 		const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string, blockTime: number) => {
-			// Reject stale buy signals (replay protection)
-			if (side === "buy" && blockTime > 0) {
-				const ageMs = Date.now() - blockTime * 1000;
-				if (ageMs > MAX_SIGNAL_AGE_MS) {
-					return; // too old, skip
-				}
+			// Reject stale signals (replay protection) — both buys and sells.
+			// If blockTime is missing, skip (can't verify freshness).
+			if (!blockTime || blockTime <= 0) {
+				return;
+			}
+			const ageMs = Date.now() - blockTime * 1000;
+			if (ageMs > MAX_SIGNAL_AGE_MS) {
+				return; // too old, skip
 			}
 			const key = `${side}:${tokenAmount}:${solAmount}`;
 			if (seen.has(key)) return;
@@ -369,7 +371,9 @@ async function pollMints(): Promise<void> {
 			}
 
 			let rateLimited = false;
+			const cursor = cursors[mint];
 			for (const sig of signatures) {
+				if (sig === cursor) break; // already processed this and older
 				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
 				try {
 					const signals = await processSignature(mint, creatorPubkey, sig);
@@ -377,9 +381,7 @@ async function pollMints(): Promise<void> {
 						pushSignal(signal);
 						for (const handler of handlers) handler(signal);
 					}
-					// Update cursor
-					cursors[mint] = sig;
-					saveCursors(cursors);
+					// cursor updated after loop
 				} catch (e: any) {
 					if (e instanceof RpcRateLimitError) {
 						console.warn("[engine] RPC rate limit; backing off.");
@@ -389,6 +391,10 @@ async function pollMints(): Promise<void> {
 					}
 					console.warn(`[engine] Failed to inspect ${sig.slice(0, 10)}...:`, e?.message ?? e);
 				}
+			}
+			if (signatures.length > 0) {
+				cursors[mint] = signatures[0];
+				saveCursors(cursors);
 			}
 			if (rateLimited) break;
 		}

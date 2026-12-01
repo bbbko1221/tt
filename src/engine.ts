@@ -9,6 +9,7 @@ import { TradeSignal, Copier } from "./types";
 import { store, updateSignalStatus } from "./store";
 import { analyzeSignal } from "./aiAnalysis";
 import { assessMint } from "./riskGate";
+import { recordBuyEntry } from "./autoSell";
 import { wallet } from "./config";
 import {
 	startAutoSell,
@@ -149,6 +150,10 @@ class CopyTradeEngine {
 			const result = await executeCopy(signal, copier, sizingMultiplier);
 			if (result === "executed") {
 				executed = true;
+				if (signal.side === "buy") {
+					const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
+					recordBuyEntry(signal.mint, entryPrice);
+				}
 				console.log(
 					`[engine] Copier ${copier.pubkey} copied ${signal.side} of ${signal.mint} (sig: ${signal.signature}).`,
 				);
@@ -163,11 +168,17 @@ class CopyTradeEngine {
 		);
 	}
 
-	setAutoSellPolicy(p: { enabled: boolean; sellPercent: number; sellAtMultiple?: number }): void {
+	setAutoSellPolicy(p: {
+		enabled: boolean;
+		sellPercent: number;
+		sellAtMultiple?: number;
+		stopLossMultiple?: number;
+	}): void {
 		setAutoSellPolicy({
 			enabled: p.enabled,
 			sellPercent: p.sellPercent,
 			sellAtMultiple: p.sellAtMultiple ?? 0,
+			stopLossMultiple: p.stopLossMultiple ?? 0.5,
 		});
 	}
 

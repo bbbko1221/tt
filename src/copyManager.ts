@@ -35,6 +35,8 @@ const COPIER_KEYPAIR_DIR = path.join(__dirname, "data", "copierKeypairs");
 const SLIPPAGE_BPS = BigInt(
 	Math.max(0, Number(process.env.COPY_TRADE_SLIPPAGE_BPS ?? 1000)),
 );
+// Per-(copier, mint) execution lock to prevent double buys.
+const executionLocks = new Set<string>();
 // Extra lamports kept on a copier to pay for the token account rent.
 const ATA_RENT_LAMPORTS = 2_100_000n;
 
@@ -212,6 +214,13 @@ export async function executeCopyBuy(
 	copier: Copier,
 	sizingMultiplier = 1,
 ): Promise<CopyResult> {
+	const lockKey = `${copier.pubkey}:${signal.mint}:buy`;
+	if (executionLocks.has(lockKey)) {
+		console.log(`[copyManager] Buy already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
+		return "skipped";
+	}
+	executionLocks.add(lockKey);
+	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
 	if (!keypair) {
 		console.error(`[copyManager] Copier keypair not found for ${copier.pubkey}`);
@@ -353,6 +362,9 @@ export async function executeCopyBuy(
 
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";
+	} finally {
+		executionLocks.delete(lockKey);
+	}
 }
 
 export async function executeCopySell(
@@ -360,6 +372,13 @@ export async function executeCopySell(
 	copier: Copier,
 	sellTokenAmount?: number,
 ): Promise<CopyResult> {
+	const lockKey = `${copier.pubkey}:${signal.mint}:sell`;
+	if (executionLocks.has(lockKey)) {
+		console.log(`[copyManager] Sell already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
+		return "skipped";
+	}
+	executionLocks.add(lockKey);
+	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
 	if (!keypair) {
 		console.error(`[copyManager] Copier keypair not found for ${copier.pubkey}`);
@@ -475,4 +494,7 @@ export async function executeCopySell(
 
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";
+	} finally {
+		executionLocks.delete(lockKey);
+	}
 }

@@ -227,7 +227,7 @@ DECIDE: follow or skip, with confidence, risk, sizing multiplier, and reasoning.
 		return decision;
 	} catch (e: any) {
 		console.warn("[aiAnalysis] OpenRouter call failed:", e?.message ?? e);
-		// Fail-open: don't block trading on AI outage.
-		return { ...DEFAULT_DECISION, reasoning: "AI call failed — defaulting to follow." };
+		// Propagate so the engine can decide fail-closed vs fail-open.
+		throw e;
 	}
 }

@@ -1,5 +1,5 @@
 export type TradeSide = "buy" | "sell";
-export type SignalStatus = "pending_approval" | "approved" | "executed" | "failed";
+export type SignalStatus = "pending_approval" | "approved" | "processing" | "executed" | "failed";
 
 export interface Creator {
 	// Solana public key of the creator / trader wallet
