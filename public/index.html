@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Pump.fun CopyTrade</title>
+<style>
+	:root { --bg: #0b0e14; --panel: #12161f; --panel2: #171c28; --border: #232a3a; --text: #e6e9f0; --muted: #8b93a7; --green: #16c784; --red: #ea3943; --blue: #3b82f6; }
+	* { box-sizing: border-box; }
+	body { margin: 0; background: var(--bg); color: var(--text); font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+	header { display: flex; align-items: center; justify-content: space-between; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 10; flex-wrap: wrap; gap: 12px; }
+	h1 { font-size: 20px; margin: 0; }
+	h1 span { color: var(--blue); }
+	.status-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel2); font-size: 13px; }
+	.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+	.status-pill.running .status-dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+	.status-pill.stopped .status-dot { background: var(--red); }
+	main { padding: 24px; max-width: 1200px; margin: 0 auto; }
+	section { margin-bottom: 32px; }
+	h2 { font-size: 16px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+	.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+	.card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+	.row { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+	.row:last-child { border-bottom: none; }
+	.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--muted); }
+	.btn { background: var(--blue); color: #fff; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 13px; }
+	.btn:hover { filter: brightness(1.1); }
+	.btn.green { background: var(--green); color: #06210f; }
+	.btn.red { background: var(--red); color: #fff; }
+	.btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+	.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+	buy { color: var(--green); font-weight: 700; }
+	sell { color: var(--red); font-weight: 700; }
+	input, select, textarea { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 13px; width: 100%; font-family: inherit; }
+	input[type="checkbox"] { width: auto; }
+	textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+	label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+	form.add { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+	form.add > div { flex: 1; min-width: 140px; }
+	table { width: 100%; border-collapse: collapse; font-size: 13px; }
+	th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px; border-bottom: 1px solid var(--border); }
+	td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+	.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+	.badge.buy { background: rgba(22,199,132,0.15); color: var(--green); }
+	.badge.sell { background: rgba(234,57,67,0.15); color: var(--red); }
+	.badge.pending { background: rgba(59,130,246,0.15); color: var(--blue); }
+	.badge.pending_approval { background: rgba(59,130,246,0.15); color: var(--blue); }
+	.badge.executed { background: rgba(22,199,132,0.15); color: var(--green); }
+	.badge.failed { background: rgba(234,57,67,0.15); color: var(--red); }
+	.chat { display: flex; gap: 8px; align-items: flex-end; }
+	.chat input, .chat textarea { flex: 1; }
+	.msg { background: var(--panel2); border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px; font-size: 13px; white-space: pre-wrap; margin-top: 8px; }
+	.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+	@media (max-width: 640px) { main { padding: 12px; } header { padding: 12px; } }
+</style>
+</head>
+<body>
+<header>
+	<h1>🚀 Pump<span>.fun</span> CopyTrade</h1>
+	<div style="display:flex;align-items:center;gap:12px;">
+		<div class="status-pill stopped" id="engineStatus"><span class="status-dot"></span><span id="engineStatusText">ARRÊT</span></div>
+		<button class="btn green" id="btnStart">Démarrer</button>
+		<button class="btn red" id="btnStop">Arrêter</button>
+	</div>
+</header>
+<main>
+	<section>
+		<h2>Créateurs suivis</h2>
+		<div class="card" style="margin-bottom:12px;">
+			<form class="add" id="addCreatorForm">
+				<div><label>Pubkey du créateur</label><input id="creatorPubkey" placeholder="Wallet du créateur" /></div>
+				<div><label>Mint pump.fun (optionnel)</label><input id="creatorMint" placeholder="Mint à suivre" /></div>
+				<div><button class="btn" type="submit">Ajouter le créateur</button></div>
+				<div><button class="btn ghost" type="button" id="btnRefreshCreators">Rafraîchir DexScreener</button></div>
+			</form>
+		</div>
+		<div class="grid" id="creatorsGrid"></div>
+	</section>
+
+	<section>
+		<h2>Signaux</h2>
+		<div class="card" style="overflow-x:auto;">
+			<table>
+				<thead><tr><th>Temps</th><th>Côté</th><th>Mint</th><th>Créateur</th><th>Token Amount</th><th>SOL Amount</th><th>Statut</th><th></th></tr></thead>
+				<tbody id="signalsTable"></tbody>
+			</table>
+		</div>
+	</section>
+
+	<section>
+		<h2>Copieurs</h2>
+		<div class="card" style="overflow-x:auto;">
+			<table>
+				<thead><tr><th>Pubkey</th><th>Allocation (SOL)</th><th>Actif</th><th>Suit</th><th>BIG</th><th></th></tr></thead>
+				<tbody id="copiersTable"></tbody>
+			</table>
+		</div>
+		<div class="card" style="margin-top:12px;">
+			<h2 style="margin-top:0;">Ajouter un copieur</h2>
+			<form class="add" id="addCopierForm">
+				<div><label>Pubkey</label><input id="copierPubkey" placeholder="Pubkey du copieur / du créateur" /></div>
+				<div><label>Allocation SOL</label><input id="copierAllocation" type="number" step="0.001" min="0" value="0.005" /></div>
+				<div style="flex:2; min-width:180px;"><label>Créateurs suivis (séparés par des virgules)</label><input id="copierCreators" placeholder="creatorPubkey1, creatorPubkey2" /></div>
+				<div><label>WhatsApp phone (E.164, optional)</label><input id="copierPhone" placeholder="+33600000000" /></div>
+				<div><label style="display:flex;align-items:center;gap:6px;"><input id="copierBig" type="checkbox" style="width:auto;" /> Gros portefeuille (BIG)</label></div>
+				<div><button class="btn" type="submit">Ajouter un copieur</button></div>
+			</form>
+			<div style="margin-top:12px;">
+				<label>Trier les copieurs par</label>
+				<select id="copierSort">
+					<option value="created" selected>Date de création</option>
+					<option value="allocation">Allocation (SOL)</option>
+					<option value="creators">Nombre de créateurs suivis</option>
+					<option value="active">Statut actif</option>
+				</select>
+			</div>
+		</div>
+	</section>
+
+	<section>
+		<h2>Auto-Vente (Sizing)</h2>
+		<div class="card">
+			<div class="row">
+				<span>Vente auto automatique activée</span>
+				<input type="checkbox" id="autoSellEnabled" />
+			</div>
+			<div class="row">
+				<span>Pourcentage de vente de la position</span>
+				<input id="autoSellPercent" type="number" step="0.05" min="0.05" max="1" value="0.5" style="width:120px;" />
+			</div>
+			<div class="row">
+				<span>Vendre quand le prix ≥ multiple du prix d'entrée</span>
+				<input id="autoSellMultiple" type="number" step="0.5" min="0" value="0" style="width:120px;" />
+			</div>
+			<button class="btn green" id="btnRunAutoSell">Exécuter l'auto-vente</button>
+			<div id="autoSellStatus" class="msg" style="margin-top:8px;">Statut : désactivé</div>
+		</div>
+	</section>
+
+	<section>
+		<h2>Backtest</h2>
+		<div class="card">
+			<div class="chat">
+				<textarea id="backtestSignals" rows="5" placeholder='[{"signature":"sig","creatorPubkey":"...","mint":"...","side":"buy","tokenAmount":"1000000","solAmount":"10000000","timestamp":1730000000000,"status":"approved"}]'></textarea>
+				<button class="btn green" id="btnRunBacktest">Exécuter le backtest</button>
+			</div>
+			<div id="backtestResult" class="msg">Résultat : —</div>
+		</div>
+	</section>
+
+	<section>
+		<h2>Pont WhatsApp</h2>
+		<div class="card">
+			<div class="chat">
+				<input id="whatsappMsg" placeholder="Message the bot, ex : /start ou follow &lt;pubkey&gt; 0.005" />
+				<button class="btn" id="btnSendWhatsapp">Envoyer</button>
+			</div>
+			<div id="whatsappReply" class="msg">La réponse du bot apparaîtra ici...</div>
+		</div>
+	</section>
+</main>
+
+<script>
+const API = "";
+let copiersCache = [];
+
+async function api(path, opts = {}) {
+	const res = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts });
+	if (!res.ok) throw new Error(path + " -> " + res.status);
+	return res.json();
+}
+
+async function refreshEngine() {
+	const { engine } = await api("/api/health");
+	const statusEl = document.getElementById("engineStatus");
+	const textEl = document.getElementById("engineStatusText");
+	statusEl.className = "status-pill " + (engine.running ? "running" : "stopped");
+	textEl.textContent = engine.running ? "EN COURS" : "ARRÊT";
+	document.getElementById("btnStart").style.display = engine.running ? "none" : "inline-block";
+	document.getElementById("btnStop").style.display = engine.running ? "inline-block" : "none";
+
+	const autoSellStatus = document.getElementById("autoSellStatus");
+	const autoSellEnabled = document.getElementById("autoSellEnabled");
+	const autoSellPercent = document.getElementById("autoSellPercent");
+	const autoSellMultiple = document.getElementById("autoSellMultiple");
+	if (autoSellEnabled) autoSellEnabled.checked = Boolean(engine.autoSell?.enabled);
+	if (autoSellPercent) autoSellPercent.value = engine.autoSell?.sellPercent ?? 0.5;
+	if (autoSellMultiple) autoSellMultiple.value = engine.autoSell?.sellAtMultiple ?? 0;
+	if (autoSellStatus) {
+		autoSellStatus.textContent = "Statut : " + (engine.autoSell?.enabled ? "ACTIVÉ (vente " + engine.autoSell?.sellPercent + ")" : "désactivé");
+	}
+}
+
+document.getElementById("btnToggleAutoSell").addEventListener("click", async () => {
+	const { policy } = await api("/api/autosell");
+	await api("/api/autosell", { method: "POST", body: JSON.stringify({ enabled: !policy.enabled, sellPercent: policy.sellPercent, sellAtMultiple: policy.sellAtMultiple }) });
+	setTimeout(refreshEngine, 800);
+});
+
+document.getElementById("btnRunAutoSell").addEventListener("click", async () => {
+	const res = await api("/api/autosell/run", { method: "POST" });
+	const st = await api("/api/health");
+	document.getElementById("autoSellStatus").textContent = "Dernière auto-vente : " + res.sold + " copieur(s) vendu(s). Moteur : " + (st.engine.running ? "EN COURS" : "ARRÊT");
+});
+
+document.getElementById("btnRunBacktest").addEventListener("click", async () => {
+	const raw = document.getElementById("backtestSignals").value;
+	let signals = [];
+	try { signals = JSON.parse(raw); } catch (e) { document.getElementById("backtestResult").textContent = "JSON invalide."; return; }
+	const res = await api("/api/backtest", { method: "POST", body: JSON.stringify({ signals }) });
+	document.getElementById("backtestResult").textContent = "Backtest OK : " + res.steps?.length + " étape(s), " + res.finalPositions?.length + " position(s) finale(s).";
+});
+
+async function discoverCreator(pubkey) {
+	try {
+		const r = await api("/api/creators/" + encodeURIComponent(pubkey) + "/discover", { method: "POST" });
+		toast("Découvert : " + (r.mints || []).length + " mint(s)");
+		await refreshCreators();
+	} catch (e) { toast("Erreur : " + e.message); }
+}
+
+async function refreshCreators() {
+	const { creators } = await api("/api/creators");
+	const grid = document.getElementById("creatorsGrid");
+	grid.innerHTML = "";
+	if (creators.length === 0) { grid.innerHTML = "<div class='card'>Aucun créateur suivi. Ajoutez-en un ou rafraîchissez depuis DexScreener.</div>"; return; }
+	for (const c of creators) {
+		const mints = c.mints || [];
+		const card = document.createElement("div");
+		card.className = "card";
+		card.innerHTML = `
+			<div style="display:flex;justify-content:space-between;gap:8px;">
+				<div><strong>${c.name || c.pubkey.slice(0, 6)}</strong> <span class="mono">${c.pubkey}</span></div>
+				<span class="badge pending">${mints.length} mint(s)</span>
+			</div>
+			<div style="margin-top:8px;font-size:12px;color:var(--muted)">Volume : $${Number(c.volumeUsd || 0).toLocaleString()}</div>
+			<div style="margin-top:10px;display:flex;gap:8px;">
+				<button class="btn green" data-follow="${c.pubkey}">Suivre ce créateur</button>
+				<button class="btn ghost" onclick="discoverCreator('${c.pubkey}')">Découvrir tous ses coins</button>
+			</div>`;
+		const btn = card.querySelector("button");
+		btn.addEventListener("click", async () => {
+			const { copiers } = await api("/api/copiers");
+			if (copiers.length > 0) {
+				const first = copiers[0];
+				const creatorsList = Array.from(new Set([...(first.creators || []), c.pubkey]));
+				await api("/api/copiers", { method: "POST", body: JSON.stringify({ pubkey: first.pubkey, allocationSol: first.allocationSol, creators: creatorsList, phone: first.phone, big: first.big }) });
+			} else {
+				await api("/api/copiers", { method: "POST", body: JSON.stringify({ allocationSol: 0.005, creators: [c.pubkey] }) });
+			}
+			refreshCopiers();
+		});
+		grid.appendChild(card);
+	}
+}
+
+async function refreshSignals() {
+	const { signals } = await api("/api/signals");
+	const tbody = document.querySelector("#signalsTable tbody");
+	tbody.innerHTML = "";
+	for (const s of signals.slice(0, 25)) {
+		const tr = document.createElement("tr");
+		tr.innerHTML = `
+			<td>${new Date(s.timestamp).toLocaleTimeString()}</td>
+			<td><span class="badge ${s.side}">${s.side.toUpperCase()}</span></td>
+			<td class="mono">${s.mint}</td>
+			<td class="mono">${s.creatorPubkey}</td>
+			<td>${Number(s.tokenAmount || 0).toLocaleString()}</td>
+			<td>${Number(s.solAmount || 0) / 1e9}</td>
+			<td><span class="badge ${s.status}">${s.status}</span></td>
+			<td>
+				${s.status === "pending_approval" ? `<button class="btn green" data-sig="${s.signature}">Approuver &amp; Copier</button>` : `<button class="btn ghost" data-sig="${s.signature}">Exécuter</button>`}
+			</td>`;
+		const btn = tr.querySelector("button");
+		btn.addEventListener("click", async () => {
+			if (s.status === "pending_approval") {
+				await api("/api/signals/" + s.signature + "/approve", { method: "POST" });
+			} else {
+				await api("/api/signals/" + s.signature + "/execute", { method: "POST" });
+			}
+			setTimeout(refreshSignals, 1500);
+		});
+		tbody.appendChild(tr);
+	}
+}
+
+async function refreshCopiers() {
+	const sortEl = document.getElementById("copierSort");
+	const sort = sortEl ? sortEl.value : "created";
+	const { copiers } = await api("/api/copiers?sort=" + sort);
+	copiersCache = copiers;
+	const tbody = document.querySelector("#copiersTable tbody");
+	tbody.innerHTML = "";
+	for (const c of copiers) {
+		const tr = document.createElement("tr");
+		tr.innerHTML = `
+			<td class="mono">${c.pubkey}</td>
+			<td>${c.allocationSol}</td>
+			<td><span class="badge ${c.active ? "executed" : "failed"}">${c.active ? "ACTIF" : "INACTIF"}</span></td>
+			<td>${(c.creators || []).length}</td>
+			<td>${c.big ? '<span class="badge executed">BIG</span>' : '<span class="badge pending">STANDARD</span>'}</td>
+			<td>
+				<button class="btn ghost" data-big="${c.pubkey}">${c.big ? "Retirer BIG" : "Marquer BIG"}</button>{" "}
+				<button class="btn ghost" data-unfollow="${c.pubkey}">Quitter le suivi</button>
+			</td>`;
+		const buttons = tr.querySelectorAll("button");
+		buttons.forEach((btn) => {
+			btn.addEventListener("click", async () => {
+				if (btn.dataset.big) {
+					const big = !btn.textContent.includes("Retirer");
+					await api("/api/copiers/" + btn.dataset.big + "/big", { method: "POST", body: JSON.stringify({ big }) });
+					refreshCopiers();
+					return;
+				}
+				const copier = copiersCache.find((c) => c.pubkey === btn.dataset.unfollow);
+				await api("/api/copiers/" + btn.dataset.unfollow + "/unfollow", { method: "POST", body: JSON.stringify({ creatorPubkey: (copier?.creators || [])[0] }) });
+				refreshCopiers();
+			});
+		});
+		tbody.appendChild(tr);
+	}
+}
+
+document.getElementById("btnStart").addEventListener("click", async () => { await api("/api/engine/start", { method: "POST" }); setTimeout(refreshEngine, 1000); });
+document.getElementById("btnStop").addEventListener("click", async () => { await api("/api/engine/stop", { method: "POST" }); setTimeout(refreshEngine, 1000); });
+document.getElementById("addCopierForm").addEventListener("submit", async (e) => {
+	e.preventDefault();
+	const pubkey = document.getElementById("copierPubkey").value;
+	const allocationSol = parseFloat(document.getElementById("copierAllocation").value) || 0.005;
+	const creators = (document.getElementById("copierCreators").value || "").split(",").map(s => s.trim()).filter(Boolean);
+	const phone = document.getElementById("copierPhone").value.trim() || undefined;
+	const big = document.getElementById("copierBig").checked;
+	await api("/api/copiers", { method: "POST", body: JSON.stringify({ pubkey, allocationSol, creators, phone, big }) });
+	refreshCopiers();
+});
+
+document.getElementById("addCreatorForm").addEventListener("submit", async (e) => {
+	e.preventDefault();
+	const pubkey = document.getElementById("creatorPubkey").value.trim();
+	const mint = document.getElementById("creatorMint").value.trim() || undefined;
+	if (!pubkey) return;
+	await api("/api/creators", { method: "POST", body: JSON.stringify({ pubkey, mint }) });
+	document.getElementById("creatorPubkey").value = "";
+	document.getElementById("creatorMint").value = "";
+	refreshCreators();
+});
+
+document.getElementById("btnRefreshCreators").addEventListener("click", async () => {
+	const btn = document.getElementById("btnRefreshCreators");
+	btn.disabled = true;
+	btn.textContent = "Chargement...";
+	try {
+		await api("/api/creators/refresh", { method: "POST" });
+		await refreshCreators();
+	} finally {
+		btn.disabled = false;
+		btn.textContent = "Rafraîchir DexScreener";
+	}
+});
+
+document.getElementById("btnSendWhatsapp").addEventListener("click", async () => {
+	const message = document.getElementById("whatsappMsg").value;
+	const res = await api("/api/whatsapp", { method: "POST", body: JSON.stringify({ message }) });
+	document.getElementById("whatsappReply").textContent = res.reply;
+});
+
+async function init() {
+	await refreshEngine();
+	setInterval(refreshEngine, 3000);
+	setInterval(refreshCreators, 15000);
+	setInterval(refreshSignals, 4000);
+	setInterval(refreshCopiers, 5000);
+	await refreshCreators();
+	await refreshSignals();
+	await refreshCopiers();
+}
+
+init();
+</script>
+</body>
+</html>

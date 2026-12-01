@@ -1,0 +1,418 @@
+import * as fs from "fs";
+import * as path from "path";
+import {
+	connection,
+	payer,
+	JITO_TIP_LAMPORTS,
+	getRandomTipAccount,
+} from "./config";
+import {
+	PublicKey,
+	VersionedTransaction,
+	TransactionMessage,
+	SystemProgram,
+	Keypair,
+	LAMPORTS_PER_SOL,
+} from "@solana/web3.js";
+import * as spl from "@solana/spl-token";
+import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
+import { searcherClient } from "./clients/jito";
+import { TradeSignal, Copier } from "./types";
+import {
+	readBondingCurve,
+	readPumpGlobal,
+	getMintTokenProgram,
+	pickFeeRecipient,
+	pickBuybackFeeRecipient,
+	buildBuyInstruction,
+	buildSellInstruction,
+	buildAtaInstruction,
+} from "./pumpIx";
+
+const COPIER_KEYPAIR_DIR = path.join(__dirname, "data", "copierKeypairs");
+
+// Accepted slippage for copied trades (basis points). 1000 = 10%.
+const SLIPPAGE_BPS = BigInt(
+	Math.max(0, Number(process.env.COPY_TRADE_SLIPPAGE_BPS ?? 1000)),
+);
+// Extra lamports kept on a copier to pay for the token account rent.
+const ATA_RENT_LAMPORTS = 2_100_000n;
+
+function saveCopierKeypair(keypair: Keypair): string {
+	fs.mkdirSync(COPIER_KEYPAIR_DIR, { recursive: true });
+	const filePath = path.join(COPIER_KEYPAIR_DIR, `${keypair.publicKey}.json`);
+	fs.writeFileSync(filePath, JSON.stringify(Array.from(keypair.secretKey)));
+	return keypair.publicKey.toString();
+}
+
+export function generateCopierKeypair(): Keypair {
+	const keypair = Keypair.generate();
+	saveCopierKeypair(keypair);
+	return keypair;
+}
+
+export function getCopierKeypairByPubkey(pubkey: string): Keypair | null {
+	const filePath = path.join(COPIER_KEYPAIR_DIR, `${pubkey}.json`);
+	if (!fs.existsSync(filePath)) return null;
+	const secretKey = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+	return Keypair.fromSecretKey(new Uint8Array(secretKey));
+}
+
+// ---------------- Copier management ----------------
+
+export function getCopiers(): Copier[] {
+	try {
+		const data = JSON.parse(
+			fs.readFileSync(
+				path.join(__dirname, "data", "copiers.json"),
+				"utf-8",
+			),
+		);
+		if (Array.isArray(data)) return data;
+	} catch (e: any) {
+		// Missing file is expected on first run: treat as an empty list.
+		if (e?.code !== "ENOENT") {
+			console.error("[copyManager] Failed to read copiers.json", e);
+		}
+	}
+	return [];
+}
+
+export function saveCopiers(copiers: Copier[]): void {
+	fs.mkdirSync(path.dirname(path.join(__dirname, "data", "copiers.json")), {
+		recursive: true,
+	});
+	fs.writeFileSync(
+		path.join(__dirname, "data", "copiers.json"),
+		JSON.stringify(copiers, null, 2),
+	);
+}
+
+export function addCopier(opts: {
+	pubkey?: string;
+	allocationSol: number;
+	creators: string[];
+	phone?: string;
+	big?: boolean;
+}): Copier {
+	const copiers = getCopiers();
+	if (opts.pubkey) {
+		const existing = copiers.find((c) => c.pubkey === opts.pubkey);
+		if (existing) {
+			existing.allocationSol = opts.allocationSol;
+			existing.creators = opts.creators;
+			existing.phone = opts.phone ?? existing.phone;
+			existing.active = true;
+			existing.big = opts.big ?? existing.big;
+			saveCopiers(copiers);
+			return existing;
+		}
+	}
+	const keypair = opts.pubkey
+		? getCopierKeypairByPubkey(opts.pubkey)
+		: generateCopierKeypair();
+	if (!keypair) {
+		throw new Error(`Copier keypair file missing for ${opts.pubkey}`);
+	}
+	const copier: Copier = {
+		pubkey: opts.pubkey ?? keypair.publicKey.toBase58(),
+		allocationSol: opts.allocationSol,
+		active: true,
+		creators: opts.creators,
+		createdAt: Date.now(),
+		phone: opts.phone,
+		big: opts.big ?? false,
+	};
+	copiers.push(copier);
+	saveCopiers(copiers);
+	return copier;
+}
+
+export function setCopierBig(pubkey: string, big: boolean): void {
+	const copiers = getCopiers();
+	const copier = copiers.find((c) => c.pubkey === pubkey);
+	if (copier) {
+		copier.big = big;
+		saveCopiers(copiers);
+	}
+}
+
+export function removeCopier(pubkey: string): void {
+	const copiers = getCopiers().filter((c) => c.pubkey !== pubkey);
+	saveCopiers(copiers);
+}
+
+export function setCopierActive(pubkey: string, active: boolean): void {
+	const copiers = getCopiers();
+	const copier = copiers.find((c) => c.pubkey === pubkey);
+	if (copier) {
+		copier.active = active;
+		saveCopiers(copiers);
+	}
+}
+
+export function setCopierCreators(pubkey: string, creators: string[]): void {
+	const copiers = getCopiers();
+	const copier = copiers.find((c) => c.pubkey === pubkey);
+	if (copier) {
+		copier.creators = creators;
+		saveCopiers(copiers);
+	}
+}
+
+// ---------------- Copy execution ----------------
+
+// Each copier sends its own single-transaction Jito bundle: the dev bundle is
+// never reused for copy trades.
+async function sendBundle(
+	bundledTxns: VersionedTransaction[],
+): Promise<boolean> {
+	try {
+		const bundleId = await searcherClient.sendBundle(
+			new JitoBundle(bundledTxns, bundledTxns.length),
+		);
+		console.log(`[copyManager] Bundle ${bundleId} sent.`);
+		return true;
+	} catch (error) {
+		const err = error as any;
+		console.error("[copyManager] Error sending bundle:", err?.message);
+		return false;
+	}
+}
+
+export type CopyResult = "executed" | "skipped" | "failed";
+
+export async function executeCopy(
+	signal: TradeSignal,
+	copier: Copier,
+	sizingMultiplier = 1,
+): Promise<CopyResult> {
+	// Paper trading mode: simulate without sending on-chain txs.
+	if (process.env.PAPER_TRADE === "true") {
+		console.log(
+			`[paper] ${copier.pubkey.slice(0, 8)} would ${signal.side} ${signal.mint.slice(0, 8)} (mult=${sizingMultiplier}).`,
+		);
+		return "executed";
+	}
+	// Targeting (including BIG-wallet cascade exits) is decided by the engine.
+	if (!copier.active) return "skipped";
+	if (signal.side === "buy") {
+		return executeCopyBuy(signal, copier, sizingMultiplier);
+	}
+	return executeCopySell(signal, copier);
+}
+
+function jitoTipInstruction() {
+	return SystemProgram.transfer({
+		fromPubkey: payer.publicKey,
+		toPubkey: getRandomTipAccount(),
+		lamports: BigInt(JITO_TIP_LAMPORTS),
+	});
+}
+
+export async function executeCopyBuy(
+	signal: TradeSignal,
+	copier: Copier,
+	sizingMultiplier = 1,
+): Promise<CopyResult> {
+	const keypair = getCopierKeypairByPubkey(copier.pubkey);
+	if (!keypair) {
+		console.error(`[copyManager] Copier keypair not found for ${copier.pubkey}`);
+		return "failed";
+	}
+	if (!(copier.allocationSol > 0)) {
+		console.log(`[copyManager] Copier ${copier.pubkey} has no allocation.`);
+		return "skipped";
+	}
+
+	const mint = new PublicKey(signal.mint);
+	const creatorTokenAmount = BigInt(signal.tokenAmount || "0");
+	const creatorSolAmount = BigInt(signal.solAmount || "0");
+	if (creatorTokenAmount <= 0n || creatorSolAmount <= 0n) {
+		console.warn(
+			`[copyManager] Invalid buy signal amounts for ${signal.mint}.`,
+		);
+		return "skipped";
+	}
+
+	const allocation = BigInt(
+		Math.floor(
+			copier.allocationSol * LAMPORTS_PER_SOL * sizingMultiplier,
+		),
+	);
+	// Mirror the creator's token/SOL ratio with the copier's SOL allocation.
+	const tokenAmount = (allocation * creatorTokenAmount) / creatorSolAmount;
+	if (tokenAmount <= 0n) {
+		console.log(
+			`[copyManager] Allocation too small for ${signal.mint}.`,
+		);
+		return "skipped";
+	}
+	const maxSolCost = allocation + (allocation * SLIPPAGE_BPS) / 10000n;
+
+	const curve = await readBondingCurve(connection, mint);
+	if (!curve) {
+		console.warn(`[copyManager] Bonding curve not found for ${signal.mint}.`);
+		return "skipped";
+	}
+	if (curve.complete) {
+		console.log(
+			`[copyManager] ${signal.mint} graduated; bonding-curve copy buy skipped.`,
+		);
+		return "skipped";
+	}
+	if (!curve.isSolQuote) {
+		console.log(
+			`[copyManager] ${signal.mint} uses a non-SOL quote; skipped.`,
+		);
+		return "skipped";
+	}
+
+	const tokenProgram = await getMintTokenProgram(connection, mint);
+	const ata = spl.getAssociatedTokenAddressSync(
+		mint,
+		keypair.publicKey,
+		true,
+		tokenProgram,
+	);
+	const existingAccount = await connection
+		.getTokenAccountBalance(ata)
+		.catch(() => null);
+	if (existingAccount && BigInt(existingAccount.value.amount) > 0n) {
+		console.log(
+			`[copyManager] Copier ${copier.pubkey} already holds ${mint}. Skipping buy.`,
+		);
+		return "skipped";
+	}
+
+	const balance = BigInt(
+		await connection.getBalance(keypair.publicKey, "confirmed"),
+	);
+	const needed = maxSolCost + (existingAccount ? 0n : ATA_RENT_LAMPORTS);
+	if (balance < needed) {
+		console.log(
+			`[copyManager] Copier ${copier.pubkey} needs ${Number(needed) / LAMPORTS_PER_SOL} SOL but has ${Number(balance) / LAMPORTS_PER_SOL}. Skipping buy.`,
+		);
+		return "skipped";
+	}
+
+	const global = await readPumpGlobal(connection);
+	const buyIx = buildBuyInstruction({
+		user: keypair.publicKey,
+		mint,
+		amount: tokenAmount,
+		maxSolCost,
+		feeRecipient: pickFeeRecipient(global, curve.isMayhemMode),
+		buybackFeeRecipient: pickBuybackFeeRecipient(global),
+		creator: curve.creator,
+		tokenProgram,
+	});
+	const ataIdempotentIx = buildAtaInstruction(
+		keypair.publicKey,
+		mint,
+		tokenProgram,
+	);
+
+	const { blockhash } = await connection.getLatestBlockhash();
+	const message = new TransactionMessage({
+		payerKey: payer.publicKey,
+		recentBlockhash: blockhash,
+		instructions: [ataIdempotentIx, buyIx, jitoTipInstruction()],
+	}).compileToV0Message();
+	const tx = new VersionedTransaction(message);
+	tx.sign([payer, keypair]);
+
+	const sent = await sendBundle([tx]);
+	return sent ? "executed" : "failed";
+}
+
+export async function executeCopySell(
+	signal: TradeSignal,
+	copier: Copier,
+	sellTokenAmount?: number,
+): Promise<CopyResult> {
+	const keypair = getCopierKeypairByPubkey(copier.pubkey);
+	if (!keypair) {
+		console.error(`[copyManager] Copier keypair not found for ${copier.pubkey}`);
+		return "failed";
+	}
+	const mint = new PublicKey(signal.mint);
+	const tokenProgram = await getMintTokenProgram(connection, mint);
+	const ata = spl.getAssociatedTokenAddressSync(
+		mint,
+		keypair.publicKey,
+		true,
+		tokenProgram,
+	);
+	const balance = await connection
+		.getTokenAccountBalance(ata)
+		.catch(() => null);
+	if (!balance) {
+		return "skipped";
+	}
+	const held = BigInt(balance.value.amount);
+	let amountToSell =
+		sellTokenAmount && sellTokenAmount > 0
+			? BigInt(Math.floor(sellTokenAmount))
+			: held;
+	if (amountToSell > held) amountToSell = held;
+	if (amountToSell <= 0n) {
+		return "skipped";
+	}
+
+	const curve = await readBondingCurve(connection, mint);
+	if (!curve) {
+		console.warn(`[copyManager] Bonding curve not found for ${signal.mint}.`);
+		return "skipped";
+	}
+	if (curve.complete) {
+		console.log(
+			`[copyManager] ${signal.mint} graduated; bonding-curve copy sell skipped.`,
+		);
+		return "skipped";
+	}
+	if (!curve.isSolQuote) {
+		console.log(
+			`[copyManager] ${signal.mint} uses a non-SOL quote; skipped.`,
+		);
+		return "skipped";
+	}
+
+	// Slippage-protected minimum SOL output.
+	let minSolOutput = 0n;
+	const creatorSolAmount = BigInt(signal.solAmount || "0");
+	const creatorTokenAmount = BigInt(signal.tokenAmount || "0");
+	if (creatorSolAmount > 0n && creatorTokenAmount > 0n) {
+		const expected = (amountToSell * creatorSolAmount) / creatorTokenAmount;
+		minSolOutput = expected - (expected * SLIPPAGE_BPS) / 10000n;
+	} else if (curve.virtualTokenReserves > 0n) {
+		const expected =
+			(amountToSell * curve.virtualQuoteReserves) /
+			(curve.virtualTokenReserves + amountToSell);
+		minSolOutput = expected - (expected * SLIPPAGE_BPS) / 10000n;
+	}
+
+	const global = await readPumpGlobal(connection);
+	const sellIx = buildSellInstruction({
+		user: keypair.publicKey,
+		mint,
+		amount: amountToSell,
+		minSolOutput,
+		feeRecipient: pickFeeRecipient(global, curve.isMayhemMode),
+		buybackFeeRecipient: pickBuybackFeeRecipient(global),
+		creator: curve.creator,
+		tokenProgram,
+	});
+
+	const { blockhash } = await connection.getLatestBlockhash();
+	const message = new TransactionMessage({
+		payerKey: payer.publicKey,
+		recentBlockhash: blockhash,
+		instructions: [sellIx, jitoTipInstruction()],
+	}).compileToV0Message();
+	const tx = new VersionedTransaction(message);
+	tx.sign([payer, keypair]);
+
+	const sent = await sendBundle([tx]);
+	return sent ? "executed" : "failed";
+}
