@@ -363,7 +363,8 @@ export async function executeCopyBuy(
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";
 	} finally {
-		executionLocks.delete(lockKey);
+		// Keep lock for 30s to prevent double-buy before landing
+		setTimeout(() => executionLocks.delete(lockKey), 30_000);
 	}
 }
 
@@ -495,6 +496,6 @@ export async function executeCopySell(
 	const sent = await sendBundle([tx]);
 	return sent ? "executed" : "failed";
 	} finally {
-		executionLocks.delete(lockKey);
+		setTimeout(() => executionLocks.delete(lockKey), 30_000);
 	}
 }

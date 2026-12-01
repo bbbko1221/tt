@@ -269,9 +269,8 @@ async function processSignature(
 	try {
 		const tx = await fetchTransactionJson(signature);
 		if (!tx) {
-			// Don't mark processed — retry next poll
 			inFlight.delete(signature);
-			return [];
+			throw new Error("TX_NOT_FOUND");
 		}
 
 		// Check for failed transaction
@@ -283,14 +282,17 @@ async function processSignature(
 		const out: TradeSignal[] = [];
 		const seen = new Set<string>();
 		const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string, blockTime: number) => {
-			// Reject stale signals (replay protection) — both buys and sells.
-			// If blockTime is missing, skip (can't verify freshness).
-			if (!blockTime || blockTime <= 0) {
-				return;
-			}
-			const ageMs = Date.now() - blockTime * 1000;
-			if (ageMs > MAX_SIGNAL_AGE_MS) {
-				return; // too old, skip
+			// Reject stale BUY signals (replay protection). Sells are never dropped
+			// for age — a delayed exit must still execute.
+			if (side === "buy") {
+				if (!blockTime || blockTime <= 0) {
+					return; // can't verify freshness → skip buy
+				}
+				const ageMs = Date.now() - blockTime * 1000;
+				if (ageMs > MAX_SIGNAL_AGE_MS) {
+					console.log(`[signalEngine] Skipping stale buy ${signature.slice(0, 10)} (age ${ageMs}ms).`);
+					return;
+				}
 			}
 			const key = `${side}:${tokenAmount}:${solAmount}`;
 			if (seen.has(key)) return;
@@ -371,9 +373,10 @@ async function pollMints(): Promise<void> {
 			}
 
 			let rateLimited = false;
+			let allOk = true;
 			const cursor = cursors[mint];
 			for (const sig of signatures) {
-				if (sig === cursor) break; // already processed this and older
+				if (sig === cursor) break;
 				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
 				try {
 					const signals = await processSignature(mint, creatorPubkey, sig);
@@ -381,18 +384,24 @@ async function pollMints(): Promise<void> {
 						pushSignal(signal);
 						for (const handler of handlers) handler(signal);
 					}
-					// cursor updated after loop
 				} catch (e: any) {
+					if (e?.message === "TX_NOT_FOUND") {
+						allOk = false;
+						continue;
+					}
 					if (e instanceof RpcRateLimitError) {
 						console.warn("[engine] RPC rate limit; backing off.");
 						await new Promise((r) => setTimeout(r, e.retryAfterMs || 2000));
 						rateLimited = true;
+						allOk = false;
 						break;
 					}
 					console.warn(`[engine] Failed to inspect ${sig.slice(0, 10)}...:`, e?.message ?? e);
+					allOk = false;
 				}
 			}
-			if (signatures.length > 0) {
+			// Only advance cursor if all signatures were processed without failure
+			if (allOk && signatures.length > 0) {
 				cursors[mint] = signatures[0];
 				saveCursors(cursors);
 			}

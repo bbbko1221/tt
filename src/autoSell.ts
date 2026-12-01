@@ -3,7 +3,6 @@ import * as spl from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyManager";
 import { store } from "./store";
-import { fetchTokenInfo } from "./api";
 import { TradeSignal } from "./types";
 import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
 import * as fs from "fs";
@@ -11,9 +10,9 @@ import * as path from "path";
 
 export interface AutoSellPolicy {
 	enabled: boolean;
-	sellPercent: number; // 0 = disabled; >0 = sell this % on take-profit
-	sellAtMultiple: number; // 0 = disabled; >0 = sell all when price >= entry * this
-	stopLossMultiple: number; // 0 = disabled; >0 = sell all when price <= entry * this
+	sellPercent: number; // 0 = disabled
+	sellAtMultiple: number; // 0 = disabled
+	stopLossMultiple: number; // 0 = disabled
 }
 
 let policy: AutoSellPolicy = {
@@ -39,9 +38,8 @@ function saveEntries(entries: Record<string, number>) {
 	} catch {}
 }
 
-// entry price per mint (persisted)
+// entry price per mint in lamports-per-token (same unit as curve price)
 const entryPrices = loadEntries();
-// guard against stacked sells
 const sellingInProgress = new Set<string>();
 
 export function getAutoSellPolicy(): AutoSellPolicy {
@@ -49,13 +47,15 @@ export function getAutoSellPolicy(): AutoSellPolicy {
 }
 
 export function setAutoSellPolicy(p: Partial<AutoSellPolicy>): void {
+	const wasEnabled = policy.enabled;
 	policy = {
 		enabled: p.enabled ?? policy.enabled,
 		sellPercent: p.sellPercent ?? policy.sellPercent,
 		sellAtMultiple: p.sellAtMultiple ?? policy.sellAtMultiple,
 		stopLossMultiple: p.stopLossMultiple ?? policy.stopLossMultiple,
 	};
-	if (p.enabled) startAutoSell();
+	if (policy.enabled && !wasEnabled) startAutoSell();
+	if (!policy.enabled && wasEnabled) stopAutoSell();
 }
 
 export function startAutoSell(): boolean {
@@ -71,10 +71,9 @@ export function stopAutoSell(): void {
 	timer = null;
 }
 
-// Record real entry price at buy time (called by engine on successful buy)
-export function recordBuyEntry(mint: string, entryPriceUsd: number) {
-	if (entryPriceUsd > 0 && !entryPrices[mint]) {
-		entryPrices[mint] = entryPriceUsd;
+export function recordBuyEntry(mint: string, entryPriceLamportsPerToken: number) {
+	if (entryPriceLamportsPerToken > 0 && !entryPrices[mint]) {
+		entryPrices[mint] = entryPriceLamportsPerToken;
 		saveEntries(entryPrices);
 	}
 }
@@ -93,10 +92,8 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 	}
 }
 
-async function getPriceUsd(mint: string): Promise<number> {
-	const info = await fetchTokenInfo(mint);
-	if (info?.priceUsd && info.priceUsd > 0) return info.priceUsd;
-	// Fallback: compute from bonding curve reserves
+// Price in lamports per token (same unit as entry price)
+async function getPriceLamportsPerToken(mint: string): Promise<number> {
 	try {
 		const curve = await readBondingCurve(connection, new PublicKey(mint));
 		if (curve && curve.virtualTokenReserves > 0n) {
@@ -107,6 +104,7 @@ async function getPriceUsd(mint: string): Promise<number> {
 }
 
 export async function runAutoSellOnce(): Promise<number> {
+	if (!policy.enabled) return 0; // disabled → do nothing
 	const copiers = getCopiers().filter((c) => c.active);
 	const creators = store.loadCreators();
 	let soldCount = 0;
@@ -114,10 +112,10 @@ export async function runAutoSellOnce(): Promise<number> {
 	for (const creator of creators) {
 		for (const mint of creator.mints) {
 			const entryPrice = entryPrices[mint];
-			if (!entryPrice || entryPrice <= 0) continue; // no entry recorded → skip
+			if (!entryPrice || entryPrice <= 0) continue;
 
-			const priceUsd = await getPriceUsd(mint);
-			if (priceUsd <= 0) continue;
+			const price = await getPriceLamportsPerToken(mint);
+			if (price <= 0) continue;
 
 			for (const copier of copiers) {
 				if (!copier.creators.includes(creator.pubkey)) continue;
@@ -131,18 +129,13 @@ export async function runAutoSellOnce(): Promise<number> {
 					let amountToSell: number | null = null;
 					let reason = "";
 
-					// Stop-loss
-					if (policy.stopLossMultiple > 0 && priceUsd <= entryPrice * policy.stopLossMultiple) {
+					if (policy.stopLossMultiple > 0 && price <= entryPrice * policy.stopLossMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `stopLoss<=entry*${policy.stopLossMultiple}`;
-					}
-					// Take-profit (full exit)
-					else if (policy.sellAtMultiple > 0 && priceUsd >= entryPrice * policy.sellAtMultiple) {
+					} else if (policy.sellAtMultiple > 0 && price >= entryPrice * policy.sellAtMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `price>=entry*${policy.sellAtMultiple}`;
-					}
-					// Partial take-profit
-					else if (policy.enabled && policy.sellPercent > 0 && priceUsd >= entryPrice * 1.1) {
+					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;

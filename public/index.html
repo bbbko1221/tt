@@ -61,6 +61,8 @@
 		<div class="status-pill stopped" id="engineStatus"><span class="status-dot"></span><span id="engineStatusText">ARRÊT</span></div>
 		<button class="btn green" id="btnStart">Démarrer</button>
 		<button class="btn red" id="btnStop">Arrêter</button>
+		<input id="apiTokenInput" placeholder="API token" style="width:140px;font-size:12px;" />
+		<button class="btn ghost" onclick="saveToken()">OK</button>
 	</div>
 </header>
 <main>
@@ -130,7 +132,11 @@
 			</div>
 			<div class="row">
 				<span>Vendre quand le prix ≥ multiple du prix d'entrée</span>
-				<input id="autoSellMultiple" type="number" step="0.5" min="0" value="0" style="width:120px;" />
+				<input id="autoSellMultiple" type="number" step="0.5" min="0" value="2" style="width:120px;" />
+			</div>
+			<div class="row">
+				<span>Stop-loss : vendre si prix <= entrée × (0 = désactivé)</span>
+				<input id="autoSellStopLoss" type="number" step="0.1" min="0" max="1" value="0.5" style="width:120px;" />
 			</div>
 			<button class="btn green" id="btnRunAutoSell">Exécuter l'auto-vente</button>
 			<div id="autoSellStatus" class="msg" style="margin-top:8px;">Statut : désactivé</div>
@@ -186,9 +192,11 @@ async function refreshEngine() {
 	const autoSellEnabled = document.getElementById("autoSellEnabled");
 	const autoSellPercent = document.getElementById("autoSellPercent");
 	const autoSellMultiple = document.getElementById("autoSellMultiple");
+	const autoSellStopLoss = document.getElementById("autoSellStopLoss");
 	if (autoSellEnabled) autoSellEnabled.checked = Boolean(engine.autoSell?.enabled);
 	if (autoSellPercent) autoSellPercent.value = engine.autoSell?.sellPercent ?? 0.5;
 	if (autoSellMultiple) autoSellMultiple.value = engine.autoSell?.sellAtMultiple ?? 0;
+	if (autoSellStopLoss) autoSellStopLoss.value = engine.autoSell?.stopLossMultiple ?? 0.5;
 	if (autoSellStatus) {
 		autoSellStatus.textContent = "Statut : " + (engine.autoSell?.enabled ? "ACTIVÉ (vente " + engine.autoSell?.sellPercent + ")" : "désactivé");
 	}
@@ -196,7 +204,8 @@ async function refreshEngine() {
 
 document.getElementById("btnToggleAutoSell").addEventListener("click", async () => {
 	const { policy } = await api("/api/autosell");
-	await api("/api/autosell", { method: "POST", body: JSON.stringify({ enabled: !policy.enabled, sellPercent: policy.sellPercent, sellAtMultiple: policy.sellAtMultiple }) });
+	const sl = document.getElementById("autoSellStopLoss");
+	await api("/api/autosell", { method: "POST", body: JSON.stringify({ enabled: !policy.enabled, sellPercent: policy.sellPercent, sellAtMultiple: policy.sellAtMultiple, stopLossMultiple: sl ? Number(sl.value) : 0.5 }) });
 	setTimeout(refreshEngine, 800);
 });
 
@@ -221,6 +230,15 @@ async function discoverCreator(pubkey) {
 		await refreshCreators();
 	} catch (e) { toast("Erreur : " + e.message); }
 }
+
+function saveToken() {
+	const v = document.getElementById("apiTokenInput").value.trim();
+	if (v) localStorage.setItem("apiToken", v);
+	else localStorage.removeItem("apiToken");
+	toast(v ? "Token sauvegardé" : "Token effacé");
+}
+// preload token input
+(function(){ const t=localStorage.getItem("apiToken"); if(t) document.getElementById("apiTokenInput").value=t; })();
 
 async function refreshCreators() {
 	const { creators } = await api("/api/creators");

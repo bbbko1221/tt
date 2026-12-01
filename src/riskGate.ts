@@ -88,10 +88,14 @@ export async function assessMint(mintStr: string): Promise<RiskAssessment> {
 		if (mintInfo && mintInfo.data.length >= 44) {
 			supply = Number(mintInfo.data.readBigUInt64LE(36));
 		}
-		// Exclude bonding curve (it legitimately holds ~79% early on).
-		const curvePda = (await import("./pumpIx")).bondingCurvePda(mint);
-		const curveAddr = curvePda.toBase58();
-		const filtered = accounts.filter((a) => a.address.toBase58() !== curveAddr);
+		// Exclude the bonding curve's ATA (it legitimately holds ~79% early on).
+		// getTokenLargestAccounts returns token account addresses, not the curve
+		// state PDA, so we must derive the curve's ATA.
+		const { bondingCurvePda: bcp, getMintTokenProgram: gmtp } = await import("./pumpIx");
+		const curveState = bcp(mint);
+		const tokenProgram = await gmtp(connection, mint);
+		const curveAta = spl.getAssociatedTokenAddressSync(mint, curveState, true, tokenProgram);
+		const filtered = accounts.filter((a) => a.address.toBase58() !== curveAta.toBase58());
 		if (filtered.length > 0 && supply > 0) {
 			const top1 = Number(filtered[0].amount);
 			const top1Pct = (top1 / supply) * 100;

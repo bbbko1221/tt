@@ -143,11 +143,12 @@ export function createApp(): any {
 	});
 
 	app.post("/api/autosell", (req: Request, res: Response) => {
-		const { enabled, sellPercent, sellAtMultiple } = req.body ?? {};
+		const { enabled, sellPercent, sellAtMultiple, stopLossMultiple } = req.body ?? {};
 		engine.setAutoSellPolicy({
 			enabled: Boolean(enabled),
-			sellPercent: Number(sellPercent ?? 0.5),
+			sellPercent: Number(sellPercent ?? 0),
 			sellAtMultiple: Number(sellAtMultiple ?? 0),
+			stopLossMultiple: Number(stopLossMultiple ?? 0.5),
 		});
 		res.json({ ok: true, policy: engine.getState().autoSell });
 	});
