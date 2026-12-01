@@ -223,6 +223,8 @@ interface DecodedTradeEvent {
 	tokenAmount: string;
 	solAmount: string;
 	blockTime: number;
+	virtualSolReserves: string;
+	virtualTokenReserves: string;
 }
 
 export function decodeTradeEvents(tx: any): DecodedTradeEvent[] {
@@ -239,6 +241,9 @@ export function decodeTradeEvents(tx: any): DecodedTradeEvent[] {
 		if (buf.length < 89) continue;
 		if (!buf.subarray(0, 8).equals(TRADE_EVENT_DISC)) continue;
 		try {
+			// virtual_sol_reserves at offset 97-105, virtual_token_reserves at 105-113
+			const vSol = buf.length >= 113 ? buf.readBigUInt64LE(97).toString() : "0";
+			const vToken = buf.length >= 113 ? buf.readBigUInt64LE(105).toString() : "0";
 			out.push({
 				mint: new PublicKey(buf.subarray(8, 40)).toBase58(),
 				solAmount: buf.readBigUInt64LE(40).toString(),
@@ -249,6 +254,8 @@ export function decodeTradeEvents(tx: any): DecodedTradeEvent[] {
 					? new PublicKey(buf.subarray(177, 209)).toBase58()
 					: "",
 				blockTime: tx.blockTime ?? 0,
+				virtualSolReserves: vSol,
+				virtualTokenReserves: vToken,
 			});
 		} catch {
 			continue;
@@ -310,6 +317,12 @@ async function processSignature(
 			const key = `${side}:${tokenAmount}:${solAmount}`;
 			if (seen.has(key)) return;
 			seen.add(key);
+			// Compute post-trade spot price from TradeEvent reserves
+			const ev = decodeTradeEvents(tx).find((e) => e.mint === mint && e.user === creatorPubkey);
+			const vSol = ev?.virtualSolReserves ?? "0";
+			const vToken = ev?.virtualTokenReserves ?? "0";
+			const spotPrice = Number(vToken) > 0 ? (Number(vSol) / Number(vToken)).toString() : undefined;
+
 			out.push({
 				signature,
 				creatorPubkey,
@@ -319,6 +332,7 @@ async function processSignature(
 				solAmount,
 				timestamp: blockTime > 0 ? blockTime * 1000 : Date.now(),
 				status: "pending_approval",
+				spotPrice,
 			});
 		};
 

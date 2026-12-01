@@ -10,6 +10,9 @@ async function main() {
 	if (!process.env.API_AUTH_TOKEN && process.env.PAPER_TRADE !== "true") {
 		console.warn("[copytrade] WARNING: API_AUTH_TOKEN not set — API is unauthenticated. Set it before exposing the port.");
 	}
+	if (process.env.AI_ANALYSIS_ENABLED === "true" && !process.env.OPENROUTER_API_KEY) {
+		console.warn("[copytrade] WARNING: AI_ANALYSIS_ENABLED=true but OPENROUTER_API_KEY is empty — AI gate will be bypassed.");
+	}
 	const server = app.listen(PORT, bindHost, () => {
 		console.log(`[copytrade] Server listening on ${bindHost}:${PORT}`);
 	});

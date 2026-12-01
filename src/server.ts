@@ -140,7 +140,7 @@ export function createApp(): any {
 				res.status(409).json({ ok: false, error: "signal too old (replay protection)" });
 				return;
 			}
-			// Price drift check: reject if curve price moved >15% from creator's price.
+			// Price drift check: reject if curve price moved >15% from creator's post-trade price.
 			try {
 				const { readBondingCurve } = await import("./pumpIx");
 				const { PublicKey } = await import("@solana/web3.js");
@@ -150,8 +150,11 @@ export function createApp(): any {
 				);
 				if (curve && curve.virtualTokenReserves > 0n) {
 					const curvePrice = Number(curve.virtualQuoteReserves) / Number(curve.virtualTokenReserves);
-					const creatorPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
-					if (creatorPrice > 0 && curvePrice > creatorPrice * 1.15) {
+					// Use post-trade spot price if available, else fall back to creator average
+					const refPrice = signal.spotPrice
+						? Number(signal.spotPrice)
+						: Number(signal.solAmount) / Number(signal.tokenAmount);
+					if (refPrice > 0 && curvePrice > refPrice * 1.15) {
 						res.status(409).json({ ok: false, error: "price drifted >15% — re-evaluate" });
 						return;
 					}

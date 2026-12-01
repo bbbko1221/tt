@@ -41,6 +41,7 @@ function saveJson(file: string, data: any) {
 
 // entry prices keyed by "copierPubkey:mint" (lamports per token)
 const entryPrices: Record<string, number> = loadJson(ENTRY_FILE, {});
+const entryTimestamps: Record<string, number> = loadJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), {});
 const partialTaken: Set<string> = new Set(loadJson(PARTIAL_FILE, [] as string[]));
 
 export function getAutoSellPolicy(): AutoSellPolicy {
@@ -81,7 +82,9 @@ export function recordBuyEntry(copierPubkey: string, mint: string, entryPriceLam
 	const key = entryKey(copierPubkey, mint);
 	if (entryPriceLamportsPerToken > 0 && !entryPrices[key]) {
 		entryPrices[key] = entryPriceLamportsPerToken;
+		entryTimestamps[key] = Date.now();
 		saveJson(ENTRY_FILE, entryPrices);
+		saveJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), entryTimestamps);
 	}
 }
 
@@ -91,6 +94,10 @@ export function clearBuyEntry(copierPubkey: string, mint: string) {
 	if (entryPrices[key]) {
 		delete entryPrices[key];
 		saveJson(ENTRY_FILE, entryPrices);
+	}
+	if (entryTimestamps[key]) {
+		delete entryTimestamps[key];
+		saveJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), entryTimestamps);
 	}
 	partialTaken.delete(key);
 	saveJson(PARTIAL_FILE, [...partialTaken]);
@@ -151,8 +158,13 @@ export async function runAutoSellOnce(): Promise<number> {
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
 					if (balance === -1 || balance === 0) {
-						// Account absent or zero balance — position closed
-						clearBuyEntry(copier.pubkey, mint);
+						// Account absent or zero balance — position may be closed.
+						// Don't clear entry if recorded < 60s ago (RPC lag).
+						const key = entryKey(copier.pubkey, mint);
+						const recordedAt = entryTimestamps[key] ?? 0;
+						if (Date.now() - recordedAt > 60_000) {
+							clearBuyEntry(copier.pubkey, mint);
+						}
 						continue;
 					}
 					if (balance === -2) {

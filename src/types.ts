@@ -27,6 +27,8 @@ export interface TradeSignal {
 	solAmount: string; // lamports
 	timestamp: number;
 	status: SignalStatus;
+	// Creator's post-trade spot price (lamports per token) from TradeEvent reserves
+	spotPrice?: string;
 }
 
 export interface Copier {
