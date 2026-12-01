@@ -2,6 +2,7 @@ import { createApp } from "./server";
 import { engine } from "./engine";
 import { PORT } from "./config";
 import { startTelegramBot } from "./telegram";
+import { store } from "./store";
 
 async function main() {
 	const app = createApp();
@@ -15,6 +16,16 @@ async function main() {
 	console.log("[copytrade] Pump.fun CopyTrade tool booting...");
 
 	// start the copy trade engine on boot
+	// Reset any signals stuck in "processing" from a previous crash.
+	const stuck = store.loadSignals().filter((s) => s.status === "processing");
+	if (stuck.length > 0) {
+		const all = store.loadSignals().map((s) =>
+			s.status === "processing" ? { ...s, status: "pending_approval" as any } : s,
+		);
+		store.saveSignals(all);
+		console.log(`[copytrade] Reset ${stuck.length} stuck processing signal(s).`);
+	}
+
 	const started = engine.start();
 	console.log(`[copytrade] Copy trade engine ${started ? "started" : "not started (no tracked mints)"}`);
 

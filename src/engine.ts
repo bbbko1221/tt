@@ -152,7 +152,7 @@ class CopyTradeEngine {
 				executed = true;
 				if (signal.side === "buy") {
 					const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
-					recordBuyEntry(signal.mint, entryPrice);
+					recordBuyEntry(copier.pubkey, signal.mint, entryPrice);
 				}
 				console.log(
 					`[engine] Copier ${copier.pubkey} copied ${signal.side} of ${signal.mint} (sig: ${signal.signature}).`,

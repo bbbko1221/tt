@@ -10,9 +10,9 @@ import * as path from "path";
 
 export interface AutoSellPolicy {
 	enabled: boolean;
-	sellPercent: number; // 0 = disabled
-	sellAtMultiple: number; // 0 = disabled
-	stopLossMultiple: number; // 0 = disabled
+	sellPercent: number;
+	sellAtMultiple: number;
+	stopLossMultiple: number;
 }
 
 let policy: AutoSellPolicy = {
@@ -23,39 +23,25 @@ let policy: AutoSellPolicy = {
 };
 let timer: any = null;
 const ENTRY_FILE = path.join(__dirname, "data", "entryPrices.json");
-
-function loadEntries(): Record<string, number> {
-	try {
-		return JSON.parse(fs.readFileSync(ENTRY_FILE, "utf-8"));
-	} catch {
-		return {};
-	}
-}
-function saveEntries(entries: Record<string, number>) {
-	try {
-		fs.mkdirSync(path.dirname(ENTRY_FILE), { recursive: true });
-		fs.writeFileSync(ENTRY_FILE, JSON.stringify(entries, null, 2));
-	} catch {}
-}
-
-// entry price per mint in lamports-per-token (same unit as curve price)
-const entryPrices = loadEntries();
-const sellingInProgress = new Set<string>();
 const PARTIAL_FILE = path.join(__dirname, "data", "partialTaken.json");
-function loadPartial(): Set<string> {
+
+function loadJson<T>(file: string, fallback: T): T {
 	try {
-		return new Set(JSON.parse(fs.readFileSync(PARTIAL_FILE, "utf-8")));
+		return JSON.parse(fs.readFileSync(file, "utf-8"));
 	} catch {
-		return new Set();
+		return fallback;
 	}
 }
-function savePartial(s: Set<string>) {
+function saveJson(file: string, data: any) {
 	try {
-		fs.mkdirSync(path.dirname(PARTIAL_FILE), { recursive: true });
-		fs.writeFileSync(PARTIAL_FILE, JSON.stringify([...s]));
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(file, JSON.stringify(data, null, 2));
 	} catch {}
 }
-const partialTaken = loadPartial();
+
+// entry prices keyed by "copierPubkey:mint" (lamports per token)
+const entryPrices: Record<string, number> = loadJson(ENTRY_FILE, {});
+const partialTaken: Set<string> = new Set(loadJson(PARTIAL_FILE, [] as string[]));
 
 export function getAutoSellPolicy(): AutoSellPolicy {
 	return policy;
@@ -86,11 +72,28 @@ export function stopAutoSell(): void {
 	timer = null;
 }
 
-export function recordBuyEntry(mint: string, entryPriceLamportsPerToken: number) {
-	if (entryPriceLamportsPerToken > 0 && !entryPrices[mint]) {
-		entryPrices[mint] = entryPriceLamportsPerToken;
-		saveEntries(entryPrices);
+function entryKey(copierPubkey: string, mint: string): string {
+	return `${copierPubkey}:${mint}`;
+}
+
+// Record entry price when a buy lands. Per-copier.
+export function recordBuyEntry(copierPubkey: string, mint: string, entryPriceLamportsPerToken: number) {
+	const key = entryKey(copierPubkey, mint);
+	if (entryPriceLamportsPerToken > 0 && !entryPrices[key]) {
+		entryPrices[key] = entryPriceLamportsPerToken;
+		saveJson(ENTRY_FILE, entryPrices);
 	}
+}
+
+// Clear entry after a full exit so re-entry records a fresh price.
+export function clearBuyEntry(copierPubkey: string, mint: string) {
+	const key = entryKey(copierPubkey, mint);
+	if (entryPrices[key]) {
+		delete entryPrices[key];
+		saveJson(ENTRY_FILE, entryPrices);
+	}
+	partialTaken.delete(key);
+	saveJson(PARTIAL_FILE, [...partialTaken]);
 }
 
 async function getTokenBalance(copierPubkey: string, mint: string): Promise<number> {
@@ -107,7 +110,6 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 	}
 }
 
-// Price in lamports per token (same unit as entry price)
 async function getPriceLamportsPerToken(mint: string): Promise<number> {
 	try {
 		const curve = await readBondingCurve(connection, new PublicKey(mint));
@@ -118,39 +120,49 @@ async function getPriceLamportsPerToken(mint: string): Promise<number> {
 	return 0;
 }
 
+const sellingInProgress = new Set<string>();
+
 export async function runAutoSellOnce(): Promise<number> {
-	if (!policy.enabled) return 0; // disabled → do nothing
+	if (!policy.enabled) return 0;
 	const copiers = getCopiers().filter((c) => c.active);
 	const creators = store.loadCreators();
 	let soldCount = 0;
 
 	for (const creator of creators) {
 		for (const mint of creator.mints) {
-			const entryPrice = entryPrices[mint];
-			if (!entryPrice || entryPrice <= 0) continue;
-
 			const price = await getPriceLamportsPerToken(mint);
 			if (price <= 0) continue;
 
 			for (const copier of copiers) {
 				if (!copier.creators.includes(creator.pubkey)) continue;
+				const key = entryKey(copier.pubkey, mint);
+				const entryPrice = entryPrices[key];
+				if (!entryPrice || entryPrice <= 0) continue;
+
 				const lockKey = `${copier.pubkey}:${mint}`;
 				if (sellingInProgress.has(lockKey)) continue;
 
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
-					if (balance <= 0) continue;
+					if (balance <= 0) {
+						// Position fully exited — clear entry for re-entry
+						clearBuyEntry(copier.pubkey, mint);
+						continue;
+					}
 
 					let amountToSell: number | null = null;
 					let reason = "";
+					let fullExit = false;
 
 					if (policy.stopLossMultiple > 0 && price <= entryPrice * policy.stopLossMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `stopLoss<=entry*${policy.stopLossMultiple}`;
+						fullExit = true;
 					} else if (policy.sellAtMultiple > 0 && price >= entryPrice * policy.sellAtMultiple) {
 						amountToSell = Math.floor(balance);
 						reason = `price>=entry*${policy.sellAtMultiple}`;
-					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1 && !partialTaken.has(`${copier.pubkey}:${mint}`)) {
+						fullExit = true;
+					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1 && !partialTaken.has(key)) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;
@@ -176,8 +188,11 @@ export async function runAutoSellOnce(): Promise<number> {
 						if (result === "executed") {
 							soldCount++;
 							if (reason.startsWith("takeProfit")) {
-								partialTaken.add(`${copier.pubkey}:${mint}`);
-								savePartial(partialTaken);
+								partialTaken.add(key);
+								saveJson(PARTIAL_FILE, [...partialTaken]);
+							}
+							if (fullExit) {
+								clearBuyEntry(copier.pubkey, mint);
 							}
 							console.log(`[autoSell] Sold ${amountToSell} of ${mint} for ${copier.pubkey} (${reason}).`);
 						}

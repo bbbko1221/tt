@@ -119,6 +119,10 @@ async function poll() {
 
 export function startTelegramBot(): boolean {
 	if (!isTelegramConfigured()) return false;
+	if (!process.env.TELEGRAM_ALLOWED_CHAT_IDS) {
+		console.warn("[telegram] TELEGRAM_ALLOWED_CHAT_IDS not set — refusing to start (security).");
+		return false;
+	}
 	void poll();
 	console.log("[telegram] Bot started (long-polling).");
 	return true;

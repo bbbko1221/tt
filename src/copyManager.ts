@@ -15,6 +15,7 @@ import {
 	LAMPORTS_PER_SOL,
 } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";
+import bs58 from "bs58";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
@@ -166,6 +167,24 @@ export function setCopierCreators(pubkey: string, creators: string[]): void {
 
 // Each copier sends its own single-transaction Jito bundle: the dev bundle is
 // never reused for copy trades.
+async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boolean> {
+	const start = Date.now();
+	while (Date.now() - start < timeoutMs) {
+		try {
+			const res = await connection.getSignatureStatuses([signature]);
+			const status = res?.value?.[0];
+			if (status) {
+				if (status.err) return false;
+				if (status.confirmationStatus === "confirmed" || status.confirmationStatus === "finalized") {
+					return true;
+				}
+			}
+		} catch {}
+		await new Promise((r) => setTimeout(r, 2000));
+	}
+	return false;
+}
+
 async function sendBundle(
 	bundledTxns: VersionedTransaction[],
 ): Promise<boolean> {
@@ -362,14 +381,18 @@ export async function executeCopyBuy(
 	}
 
 	const sent = await sendBundle([tx]);
-	if (sent) keepLock = true;
-	return sent ? "executed" : "failed";
-	} finally {
-		if (keepLock) {
-			setTimeout(() => executionLocks.delete(lockKey), 15_000);
-		} else {
-			executionLocks.delete(lockKey);
+	let landed = sent;
+	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
+		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
+		if (!landed) {
+			console.warn(`[copyManager] Bundle not confirmed for ${copier.pubkey.slice(0, 8)}.`);
 		}
+	}
+	if (sent && landed) keepLock = true;
+	else executionLocks.delete(lockKey);
+	return sent && landed ? "executed" : "failed";
+	} finally {
+		// no-op: lock handled above
 	}
 }
 
@@ -500,13 +523,17 @@ export async function executeCopySell(
 	}
 
 	const sent = await sendBundle([tx]);
-	if (sent) keepLock = true;
-	return sent ? "executed" : "failed";
-	} finally {
-		if (keepLock) {
-			setTimeout(() => executionLocks.delete(lockKey), 15_000);
-		} else {
-			executionLocks.delete(lockKey);
+	let landed = sent;
+	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
+		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
+		if (!landed) {
+			console.warn(`[copyManager] Bundle not confirmed for ${copier.pubkey.slice(0, 8)}.`);
 		}
+	}
+	if (sent && landed) keepLock = true;
+	else executionLocks.delete(lockKey);
+	return sent && landed ? "executed" : "failed";
+	} finally {
+		// no-op: lock handled above
 	}
 }

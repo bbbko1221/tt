@@ -45,6 +45,8 @@ function saveCursors(cursors: Record<string, string>) {
 
 // Max age for a buy signal to be considered actionable (ms)
 const MAX_SIGNAL_AGE_MS = 10_000;
+// Engine start time for filtering old sells on first poll
+let engineStartTime = 0;
 
 // Bounded dedupe set
 function markProcessed(signature: string): void {
@@ -87,6 +89,7 @@ export function getTrackedMints(): TrackedMint[] {
 
 export function startCopyTradeEngine(): boolean {
 	if (running) return false; // already running, don't reset
+	engineStartTime = Math.floor(Date.now() / 1000);
 	const mints = getTrackedMints();
 	if (mints.length === 0) {
 		console.log("[engine] No tracked mints. Add a creator + mint first.");
@@ -282,8 +285,7 @@ async function processSignature(
 		const out: TradeSignal[] = [];
 		const seen = new Set<string>();
 		const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string, blockTime: number) => {
-			// Reject stale BUY signals (replay protection). Sells are never dropped
-			// for age — a delayed exit must still execute.
+			// Reject stale BUY signals (replay protection).
 			if (side === "buy") {
 				if (!blockTime || blockTime <= 0) {
 					return; // can't verify freshness → skip buy
@@ -293,6 +295,11 @@ async function processSignature(
 					console.log(`[signalEngine] Skipping stale buy ${signature.slice(0, 10)} (age ${ageMs}ms).`);
 					return;
 				}
+			}
+			// For sells: skip if older than engine start (first-poll replay protection).
+			if (side === "sell" && blockTime > 0 && engineStartTime > 0 && blockTime < engineStartTime) {
+				console.log(`[signalEngine] Skipping old sell ${signature.slice(0, 10)} (before engine start).`);
+				return;
 			}
 			const key = `${side}:${tokenAmount}:${solAmount}`;
 			if (seen.has(key)) return;
@@ -375,18 +382,12 @@ async function pollMints(): Promise<void> {
 			let rateLimited = false;
 			let allOk = true;
 			const cursor = cursors[mint];
-			const isFirstPoll = !cursor;
 			for (const sig of signatures) {
 				if (sig === cursor) break;
 				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
 				try {
 					const signals = await processSignature(mint, creatorPubkey, sig);
-					// On first poll (no cursor), skip sells to avoid replaying
-					// old creator sells that would dump copier positions.
-					const filtered = isFirstPoll
-						? signals.filter((s) => s.side !== "sell")
-						: signals;
-					for (const signal of filtered) {
+					for (const signal of signals) {
 						pushSignal(signal);
 						for (const handler of handlers) handler(signal);
 					}
