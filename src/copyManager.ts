@@ -167,7 +167,7 @@ export function setCopierCreators(pubkey: string, creators: string[]): void {
 
 // Each copier sends its own single-transaction Jito bundle: the dev bundle is
 // never reused for copy trades.
-async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boolean> {
+async function confirmLanding(signature: string, timeoutMs = 6000): Promise<boolean> {
 	const start = Date.now();
 	while (Date.now() - start < timeoutMs) {
 		try {
@@ -180,7 +180,7 @@ async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boo
 				}
 			}
 		} catch {}
-		await new Promise((r) => setTimeout(r, 2000));
+		await new Promise((r) => setTimeout(r, 500));
 	}
 	return false;
 }
@@ -392,7 +392,11 @@ export async function executeCopyBuy(
 	else executionLocks.delete(lockKey);
 	return sent && landed ? "executed" : "failed";
 	} finally {
-		// no-op: lock handled above
+		if (keepLock) {
+			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+		} else {
+			executionLocks.delete(lockKey);
+		}
 	}
 }
 
@@ -534,6 +538,10 @@ export async function executeCopySell(
 	else executionLocks.delete(lockKey);
 	return sent && landed ? "executed" : "failed";
 	} finally {
-		// no-op: lock handled above
+		if (keepLock) {
+			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+		} else {
+			executionLocks.delete(lockKey);
+		}
 	}
 }

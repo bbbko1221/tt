@@ -146,22 +146,25 @@ class CopyTradeEngine {
 		});
 
 		let executed = false;
-		for (const copier of targets) {
-			const result = await executeCopy(signal, copier, sizingMultiplier);
-			if (result === "executed") {
-				executed = true;
-				if (signal.side === "buy") {
-					const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
-					recordBuyEntry(copier.pubkey, signal.mint, entryPrice);
+		const results = await Promise.allSettled(
+			targets.map(async (copier) => {
+				const result = await executeCopy(signal, copier, sizingMultiplier);
+				if (result === "executed") {
+					executed = true;
+					if (signal.side === "buy") {
+						const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
+						recordBuyEntry(copier.pubkey, signal.mint, entryPrice);
+					}
+					console.log(
+						`[engine] Copier ${copier.pubkey} copied ${signal.side} of ${signal.mint} (sig: ${signal.signature}).`,
+					);
+					for (const handler of this.executedHandlers) {
+						handler(signal, copier);
+					}
 				}
-				console.log(
-					`[engine] Copier ${copier.pubkey} copied ${signal.side} of ${signal.mint} (sig: ${signal.signature}).`,
-				);
-				for (const handler of this.executedHandlers) {
-					handler(signal, copier);
-				}
-			}
-		}
+				return result;
+			}),
+		);
 		updateSignalStatus(
 			signal.signature,
 			executed ? "executed" : "failed",

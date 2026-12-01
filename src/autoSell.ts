@@ -105,8 +105,14 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 	try {
 		const balance = await connection.getTokenAccountBalance(ata);
 		return Number(balance.value.amount);
-	} catch {
-		return 0;
+	} catch (e: any) {
+		// Distinguish "account not found" (position closed) from RPC error.
+		const msg = String(e?.message ?? e);
+		if (msg.includes("could not find account") || msg.includes("Invalid param")) {
+			return -1; // sentinel: account genuinely absent
+		}
+		// RPC error (429, timeout, etc.) — return -2 to signal "unknown"
+		return -2;
 	}
 }
 
@@ -144,9 +150,13 @@ export async function runAutoSellOnce(): Promise<number> {
 
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
-					if (balance <= 0) {
-						// Position fully exited — clear entry for re-entry
+					if (balance === -1) {
+						// Account genuinely absent — position closed
 						clearBuyEntry(copier.pubkey, mint);
+						continue;
+					}
+					if (balance === -2 || balance <= 0) {
+						// RPC error or zero balance — skip without touching entry
 						continue;
 					}
 

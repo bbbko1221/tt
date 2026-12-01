@@ -133,6 +133,14 @@ export function createApp(): any {
 			res.json({ ok: true, signal });
 			return;
 		}
+		// Replay protection: reject stale buys at approval time.
+		if (signal.side === "buy" && signal.timestamp > 0) {
+			const ageMs = Date.now() - signal.timestamp;
+			if (ageMs > 10_000) {
+				res.status(409).json({ ok: false, error: "signal too old (replay protection)" });
+				return;
+			}
+		}
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		res.json({ ok: true, signal });
