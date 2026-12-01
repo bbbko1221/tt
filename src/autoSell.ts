@@ -150,15 +150,16 @@ export async function runAutoSellOnce(): Promise<number> {
 
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
-					if (balance === -1) {
-						// Account genuinely absent — position closed
+					if (balance === -1 || balance === 0) {
+						// Account absent or zero balance — position closed
 						clearBuyEntry(copier.pubkey, mint);
 						continue;
 					}
-					if (balance === -2 || balance <= 0) {
-						// RPC error or zero balance — skip without touching entry
+					if (balance === -2) {
+						// RPC error — skip without touching entry
 						continue;
 					}
+					if (balance < 0) continue;
 
 					let amountToSell: number | null = null;
 					let reason = "";

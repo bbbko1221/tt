@@ -296,10 +296,16 @@ async function processSignature(
 					return;
 				}
 			}
-			// For sells: skip if older than engine start (first-poll replay protection).
-			if (side === "sell" && blockTime > 0 && engineStartTime > 0 && blockTime < engineStartTime) {
-				console.log(`[signalEngine] Skipping old sell ${signature.slice(0, 10)} (before engine start).`);
-				return;
+			// For sells on first poll (no cursor): skip if older than engine start.
+			// This prevents replaying old creator sells on startup.
+			// With a cursor, all sells are processed (dedup handles repeats).
+			if (side === "sell" && blockTime > 0 && engineStartTime > 0) {
+				const cursors = loadCursors();
+				const hasCursor = !!cursors[mint];
+				if (!hasCursor && blockTime < engineStartTime) {
+					console.log(`[signalEngine] Skipping old sell ${signature.slice(0, 10)} (before engine start, first poll).`);
+					return;
+				}
 			}
 			const key = `${side}:${tokenAmount}:${solAmount}`;
 			if (seen.has(key)) return;

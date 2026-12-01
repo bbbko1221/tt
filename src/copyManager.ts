@@ -167,7 +167,7 @@ export function setCopierCreators(pubkey: string, creators: string[]): void {
 
 // Each copier sends its own single-transaction Jito bundle: the dev bundle is
 // never reused for copy trades.
-async function confirmLanding(signature: string, timeoutMs = 6000): Promise<boolean> {
+async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boolean> {
 	const start = Date.now();
 	while (Date.now() - start < timeoutMs) {
 		try {

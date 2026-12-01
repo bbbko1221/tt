@@ -9,7 +9,7 @@ import { TradeSignal, Copier } from "./types";
 import { store, updateSignalStatus } from "./store";
 import { analyzeSignal } from "./aiAnalysis";
 import { assessMint } from "./riskGate";
-import { recordBuyEntry } from "./autoSell";
+import { recordBuyEntry, clearBuyEntry } from "./autoSell";
 import { wallet } from "./config";
 import {
 	startAutoSell,
@@ -154,6 +154,8 @@ class CopyTradeEngine {
 					if (signal.side === "buy") {
 						const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
 						recordBuyEntry(copier.pubkey, signal.mint, entryPrice);
+					} else if (signal.side === "sell") {
+						clearBuyEntry(copier.pubkey, signal.mint);
 					}
 					console.log(
 						`[engine] Copier ${copier.pubkey} copied ${signal.side} of ${signal.mint} (sig: ${signal.signature}).`,
@@ -165,6 +167,11 @@ class CopyTradeEngine {
 				return result;
 			}),
 		);
+		for (const r of results) {
+			if (r.status === "rejected") {
+				console.warn("[engine] Copier execution rejected:", r.reason?.message ?? r.reason);
+			}
+		}
 		updateSignalStatus(
 			signal.signature,
 			executed ? "executed" : "failed",
