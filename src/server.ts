@@ -133,34 +133,7 @@ export function createApp(): any {
 			res.json({ ok: true, signal });
 			return;
 		}
-		// Replay protection: reject stale buys at approval time (90s window).
-		if (signal.side === "buy" && signal.timestamp > 0) {
-			const ageMs = Date.now() - signal.timestamp;
-			if (ageMs > 90_000) {
-				res.status(409).json({ ok: false, error: "signal too old (replay protection)" });
-				return;
-			}
-			// Price drift check: reject if curve price moved >15% from creator's post-trade price.
-			try {
-				const { readBondingCurve } = await import("./pumpIx");
-				const { PublicKey } = await import("@solana/web3.js");
-				const curve = await readBondingCurve(
-					(await import("./config")).connection,
-					new PublicKey(signal.mint),
-				);
-				if (curve && curve.virtualTokenReserves > 0n) {
-					const curvePrice = Number(curve.virtualQuoteReserves) / Number(curve.virtualTokenReserves);
-					// Use post-trade spot price if available, else fall back to creator average
-					const refPrice = signal.spotPrice
-						? Number(signal.spotPrice)
-						: Number(signal.solAmount) / Number(signal.tokenAmount);
-					if (refPrice > 0 && curvePrice > refPrice * 1.15) {
-						res.status(409).json({ ok: false, error: "price drifted >15% — re-evaluate" });
-						return;
-					}
-				}
-			} catch {}
-		}
+		// Replay/drift guards now live in engine.processSignal (all routes).
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		res.json({ ok: true, signal });

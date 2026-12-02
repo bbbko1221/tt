@@ -5,6 +5,7 @@ import { fetchTransactionJson, RpcRateLimitError } from "./rpc";
 import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
 import { TRADE_EVENT_DISC, DISC } from "./pumpIx";
+import { isBuyStale, isSellBeforeEntry } from "./core/signalGuards";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -293,15 +294,9 @@ async function processSignature(
 		const seen = new Set<string>();
 		const push = (side: "buy" | "sell", tokenAmount: string, solAmount: string, blockTime: number) => {
 			// Reject stale BUY signals (replay protection).
-			if (side === "buy") {
-				if (!blockTime || blockTime <= 0) {
-					return; // can't verify freshness → skip buy
-				}
-				const ageMs = Date.now() - blockTime * 1000;
-				if (ageMs > MAX_SIGNAL_AGE_MS) {
-					console.log(`[signalEngine] Skipping stale buy ${signature.slice(0, 10)} (age ${ageMs}ms).`);
-					return;
-				}
+			if (side === "buy" && isBuyStale(Date.now(), blockTime * 1000)) {
+				console.log(`[signalEngine] Skipping stale buy ${signature.slice(0, 10)}.`);
+				return;
 			}
 			// For sells on first poll (no cursor): skip if older than engine start.
 			// This prevents replaying old creator sells on startup.

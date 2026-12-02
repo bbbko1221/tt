@@ -16,6 +16,7 @@ import {
 } from "@solana/web3.js";
 import * as spl from "@solana/spl-token";
 import bs58 from "bs58";
+import { LockSet } from "./core/locks";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
@@ -37,7 +38,7 @@ const SLIPPAGE_BPS = BigInt(
 	Math.max(0, Number(process.env.COPY_TRADE_SLIPPAGE_BPS ?? 1000)),
 );
 // Per-(copier, mint) execution lock to prevent double buys.
-const executionLocks = new Set<string>();
+const executionLocks = new LockSet();
 // Extra lamports kept on a copier to pay for the token account rent.
 const ATA_RENT_LAMPORTS = 2_100_000n;
 
@@ -238,7 +239,7 @@ export async function executeCopyBuy(
 		console.log(`[copyManager] Buy already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
 		return "skipped";
 	}
-	executionLocks.add(lockKey);
+	executionLocks.acquire(lockKey);
 	let keepLock = false;
 	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
@@ -385,17 +386,29 @@ export async function executeCopyBuy(
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
-			console.warn(`[copyManager] Bundle not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+			// Bundle may land after the confirmation timeout. Check the copier's
+			// token balance: if tokens arrived, treat as landed (protects entry).
+			try {
+				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
+				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+				if (bal && BigInt(bal.value.amount) > 0n) {
+					landed = true;
+					console.log(`[copyManager] Buy landed late (balance confirmed) for ${copier.pubkey.slice(0, 8)}.`);
+				}
+			} catch {}
+			if (!landed) {
+				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+			}
 		}
 	}
 	if (sent && landed) keepLock = true;
-	else executionLocks.delete(lockKey);
+	else executionLocks.release(lockKey);
 	return sent && landed ? "executed" : "failed";
 	} finally {
 		if (keepLock) {
-			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+			executionLocks.releaseAfter(lockKey, 15_000);
 		} else {
-			executionLocks.delete(lockKey);
+			executionLocks.release(lockKey);
 		}
 	}
 }
@@ -410,7 +423,7 @@ export async function executeCopySell(
 		console.log(`[copyManager] Sell already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
 		return "skipped";
 	}
-	executionLocks.add(lockKey);
+	executionLocks.acquire(lockKey);
 	let keepLock = false;
 	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
@@ -531,17 +544,31 @@ export async function executeCopySell(
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
-			console.warn(`[copyManager] Bundle not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+			// Bundle may land after the confirmation timeout. Check the copier's
+			// token balance: if tokens arrived, treat as landed (protects entry).
+			try {
+				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
+				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+				if (bal && BigInt(bal.value.amount) > 0n) {
+					landed = true;
+					console.log(`[copyManager] Buy landed late (balance confirmed) for ${copier.pubkey.slice(0, 8)}.`);
+				}
+			} catch {}
+			if (!landed) {
+				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+			}
 		}
 	}
 	if (sent && landed) keepLock = true;
-	else executionLocks.delete(lockKey);
+	else executionLocks.release(lockKey);
 	return sent && landed ? "executed" : "failed";
 	} finally {
 		if (keepLock) {
-			setTimeout(() => executionLocks.delete(lockKey), 15_000);
+			executionLocks.releaseAfter(lockKey, 15_000);
 		} else {
-			executionLocks.delete(lockKey);
+			executionLocks.release(lockKey);
 		}
 	}
 }
+
+

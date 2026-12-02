@@ -7,7 +7,8 @@
 		"start": "ts-node src/index.ts",
 		"dev": "ts-node-dev src/index.ts",
 		"build": "tsc",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"test": "node --require ts-node/register --test test/*.test.ts"
 	},
 	"author": "kobolt",
 	"license": "ISC",

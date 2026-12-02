@@ -10,6 +10,10 @@ import { store, updateSignalStatus } from "./store";
 import { analyzeSignal } from "./aiAnalysis";
 import { assessMint } from "./riskGate";
 import { recordBuyEntry, clearBuyEntry } from "./autoSell";
+import { isApprovalExpired, isPriceDriftTooHigh } from "./core/signalGuards";
+import { readBondingCurve } from "./pumpIx";
+import { PublicKey } from "@solana/web3.js";
+import { connection } from "./config";
 import { wallet } from "./config";
 import {
 	startAutoSell,
@@ -87,6 +91,27 @@ class CopyTradeEngine {
 	}
 
 	async processSignal(signal: TradeSignal): Promise<void> {
+		// Replay / drift guards for buys — applied to ALL execution routes.
+		if (signal.side === "buy") {
+			if (isApprovalExpired(Date.now(), signal.timestamp)) {
+				console.log(`[engine] Signal ${signal.signature.slice(0, 10)} too old — refusing.`);
+				updateSignalStatus(signal.signature, "failed");
+				return;
+			}
+			try {
+				const curve = await readBondingCurve(connection, new PublicKey(signal.mint));
+				if (curve && curve.virtualTokenReserves > 0n) {
+					const curvePrice = Number(curve.virtualQuoteReserves) / Number(curve.virtualTokenReserves);
+					const refPrice = signal.spotPrice ? Number(signal.spotPrice) : Number(signal.solAmount) / Number(signal.tokenAmount);
+					if (isPriceDriftTooHigh(curvePrice, refPrice)) {
+						console.log(`[engine] Signal ${signal.signature.slice(0, 10)} price drifted >15% — refusing.`);
+						updateSignalStatus(signal.signature, "failed");
+						return;
+					}
+				}
+			} catch {}
+		}
+
 		const copiers: Copier[] = store.loadCopiers();
 		const bigWalletSet = new Set<string>([wallet.publicKey.toBase58()]);
 		for (const c of copiers) {

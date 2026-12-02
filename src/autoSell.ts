@@ -5,6 +5,7 @@ import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyMan
 import { store } from "./store";
 import { TradeSignal } from "./types";
 import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
+import { shouldClearEntry } from "./core/signalGuards";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -143,14 +144,16 @@ export async function runAutoSellOnce(): Promise<number> {
 
 	for (const creator of creators) {
 		for (const mint of creator.mints) {
+			// Only consider (copier, mint) pairs that actually have an entry.
+			const positions = copiers
+				.filter((c) => c.creators.includes(creator.pubkey) && entryPrices[entryKey(c.pubkey, mint)] > 0)
+				.map((c) => ({ copier: c, key: entryKey(c.pubkey, mint), entryPrice: entryPrices[entryKey(c.pubkey, mint)] }));
+			if (positions.length === 0) continue; // no RPC call for mints without positions
+
 			const price = await getPriceLamportsPerToken(mint);
 			if (price <= 0) continue;
 
-			for (const copier of copiers) {
-				if (!copier.creators.includes(creator.pubkey)) continue;
-				const key = entryKey(copier.pubkey, mint);
-				const entryPrice = entryPrices[key];
-				if (!entryPrice || entryPrice <= 0) continue;
+			for (const { copier, key, entryPrice } of positions) {
 
 				const lockKey = `${copier.pubkey}:${mint}`;
 				if (sellingInProgress.has(lockKey)) continue;
@@ -160,9 +163,7 @@ export async function runAutoSellOnce(): Promise<number> {
 					if (balance === -1 || balance === 0) {
 						// Account absent or zero balance — position may be closed.
 						// Don't clear entry if recorded < 60s ago (RPC lag).
-						const key = entryKey(copier.pubkey, mint);
-						const recordedAt = entryTimestamps[key] ?? 0;
-						if (Date.now() - recordedAt > 60_000) {
+						if (shouldClearEntry(Date.now(), entryTimestamps[key])) {
 							clearBuyEntry(copier.pubkey, mint);
 						}
 						continue;
