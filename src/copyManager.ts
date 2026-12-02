@@ -397,7 +397,7 @@ export async function executeCopyBuy(
 				}
 			} catch {}
 			if (!landed) {
-				console.warn(`[copyManager] Sell not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
 			}
 		}
 	}
@@ -548,7 +548,15 @@ export async function executeCopySell(
 			// that the copier's token balance actually DECREASED (partial or full).
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
-				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+				const bal = await connection.getTokenAccountBalance(ata).catch((e: any) => {
+					const msg = String(e?.message ?? e);
+					// A full exit may close the ATA; account-not-found with a pre-send
+					// positive balance means the sell landed.
+					if (msg.includes("could not find account") || msg.includes("Invalid param")) {
+						return { value: { amount: "0" } };
+					}
+					return null;
+				});
 				if (bal && BigInt(bal.value.amount) < held) {
 					landed = true;
 					console.log(`[copyManager] Sell landed late (balance decreased) for ${copier.pubkey.slice(0, 8)}.`);
@@ -570,5 +578,6 @@ export async function executeCopySell(
 		}
 	}
 }
+
 
 

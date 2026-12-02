@@ -129,15 +129,19 @@ export function createApp(): any {
 			res.status(404).json({ ok: false });
 			return;
 		}
-		if (signal.status !== "pending_approval") {
+		if (signal.status === "executed") {
 			res.json({ ok: true, signal });
+			return;
+		}
+		if (signal.status !== "pending_approval") {
+			res.status(409).json({ ok: false, error: "signal already processed", signal });
 			return;
 		}
 		// Replay/drift guards now live in engine.processSignal (all routes).
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		const finalSignal = store.loadSignals().find((s) => s.signature === signature) ?? signal;
-		res.json({ ok: finalSignal.status === "executed", signal: finalSignal });
+		res.status(finalSignal.status === "executed" ? 200 : 409).json({ ok: finalSignal.status === "executed", signal: finalSignal });
 	});
 
 	app.get("/api/autosell", (_req: Request, res: Response) => {
@@ -223,7 +227,7 @@ export function createApp(): any {
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
 		const finalSignal = store.loadSignals().find((s) => s.signature === signature) ?? signal;
-		res.json({ ok: finalSignal.status === "executed", signal: finalSignal });
+		res.status(finalSignal.status === "executed" ? 200 : 409).json({ ok: finalSignal.status === "executed", signal: finalSignal });
 	});
 
 	app.post("/api/whatsapp", async (req: Request, res: Response) => {
@@ -274,3 +278,4 @@ export function createApp(): any {
 
 	return app;
 }
+

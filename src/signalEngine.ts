@@ -6,7 +6,7 @@ import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
 import { TRADE_EVENT_DISC, DISC } from "./pumpIx";
 import { isBuyStale } from "./core/signalGuards";
-import { isSellBeforeAnyEntry } from "./autoSell";
+import { isSellBeforeAnyEntry } from "./core/entryLedger";
 import * as fs from "fs";
 import * as path from "path";
 

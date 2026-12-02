@@ -5,9 +5,17 @@ import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyMan
 import { store } from "./store";
 import { TradeSignal } from "./types";
 import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
-import { shouldClearEntry, isSellBeforeEntry } from "./core/signalGuards";
-import * as fs from "fs";
-import * as path from "path";
+import {
+	entryKey,
+	getEntryPrice,
+	getEntryTimestamp,
+	hasEntry,
+	recordEntry,
+	clearEntry,
+	forceClearEntry,
+	markPartialTaken,
+	isPartialTaken,
+} from "./core/entryLedger";
 
 export interface AutoSellPolicy {
 	enabled: boolean;
@@ -23,40 +31,10 @@ let policy: AutoSellPolicy = {
 	stopLossMultiple: 0.5,
 };
 let timer: any = null;
-const ENTRY_FILE = path.join(__dirname, "data", "entryPrices.json");
-const PARTIAL_FILE = path.join(__dirname, "data", "partialTaken.json");
-
-function loadJson<T>(file: string, fallback: T): T {
-	try {
-		return JSON.parse(fs.readFileSync(file, "utf-8"));
-	} catch {
-		return fallback;
-	}
-}
-function saveJson(file: string, data: any) {
-	try {
-		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(file, JSON.stringify(data, null, 2));
-	} catch {}
-}
-
-// entry prices keyed by "copierPubkey:mint" (lamports per token)
-const entryPrices: Record<string, number> = loadJson(ENTRY_FILE, {});
-const entryTimestamps: Record<string, number> = loadJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), {});
-const partialTaken: Set<string> = new Set(loadJson(PARTIAL_FILE, [] as string[]));
+const sellingInProgress = new Set<string>();
 
 export function getAutoSellPolicy(): AutoSellPolicy {
 	return policy;
-}
-
-/** True if a creator sell happened before any known copier entry on this mint. */
-export function isSellBeforeAnyEntry(mint: string, sellBlockTimeMs: number): boolean {
-	if (!(sellBlockTimeMs > 0)) return false;
-	const entries = Object.entries(entryTimestamps)
-		.filter(([k]) => k.endsWith(`:${mint}`))
-		.map(([, v]) => v);
-	if (entries.length === 0) return false;
-	return entries.every((entryMs) => isSellBeforeEntry(sellBlockTimeMs, entryMs));
 }
 
 export function setAutoSellPolicy(p: Partial<AutoSellPolicy>): void {
@@ -84,39 +62,17 @@ export function stopAutoSell(): void {
 	timer = null;
 }
 
-function entryKey(copierPubkey: string, mint: string): string {
-	return `${copierPubkey}:${mint}`;
-}
-
-// Record entry price when a buy lands. Per-copier.
 export function recordBuyEntry(copierPubkey: string, mint: string, entryPriceLamportsPerToken: number) {
-	const key = entryKey(copierPubkey, mint);
-	if (entryPriceLamportsPerToken > 0 && !entryPrices[key]) {
-		entryPrices[key] = entryPriceLamportsPerToken;
-		entryTimestamps[key] = Date.now();
-		saveJson(ENTRY_FILE, entryPrices);
-		saveJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), entryTimestamps);
-	}
+	recordEntry(entryKey(copierPubkey, mint), entryPriceLamportsPerToken);
 }
 
-// Clear entry after a full exit so re-entry records a fresh price.
 export function clearBuyEntry(copierPubkey: string, mint: string) {
-	const key = entryKey(copierPubkey, mint);
-	if (entryPrices[key]) {
-		delete entryPrices[key];
-		saveJson(ENTRY_FILE, entryPrices);
-	}
-	if (entryTimestamps[key]) {
-		delete entryTimestamps[key];
-		saveJson(ENTRY_FILE.replace("entryPrices", "entryTimestamps"), entryTimestamps);
-	}
-	partialTaken.delete(key);
-	saveJson(PARTIAL_FILE, [...partialTaken]);
+	forceClearEntry(copierPubkey, mint);
 }
 
 async function getTokenBalance(copierPubkey: string, mint: string): Promise<number> {
 	const keypair = getCopierKeypairByPubkey(copierPubkey);
-	if (!keypair) return 0;
+	if (!keypair) return -2;
 	const mintPk = new PublicKey(mint);
 	const tokenProgram = await getMintTokenProgram(connection, mintPk);
 	const ata = await spl.getAssociatedTokenAddress(mintPk, keypair.publicKey, true, tokenProgram);
@@ -124,12 +80,8 @@ async function getTokenBalance(copierPubkey: string, mint: string): Promise<numb
 		const balance = await connection.getTokenAccountBalance(ata);
 		return Number(balance.value.amount);
 	} catch (e: any) {
-		// Distinguish "account not found" (position closed) from RPC error.
 		const msg = String(e?.message ?? e);
-		if (msg.includes("could not find account") || msg.includes("Invalid param")) {
-			return -1; // sentinel: account genuinely absent
-		}
-		// RPC error (429, timeout, etc.) — return -2 to signal "unknown"
+		if (msg.includes("could not find account") || msg.includes("Invalid param")) return -1;
 		return -2;
 	}
 }
@@ -144,8 +96,6 @@ async function getPriceLamportsPerToken(mint: string): Promise<number> {
 	return 0;
 }
 
-const sellingInProgress = new Set<string>();
-
 export async function runAutoSellOnce(): Promise<number> {
 	if (!policy.enabled) return 0;
 	const copiers = getCopiers().filter((c) => c.active);
@@ -154,35 +104,29 @@ export async function runAutoSellOnce(): Promise<number> {
 
 	for (const creator of creators) {
 		for (const mint of creator.mints) {
-			// Only consider (copier, mint) pairs that actually have an entry.
 			const positions = copiers
-				.filter((c) => c.creators.includes(creator.pubkey) && entryPrices[entryKey(c.pubkey, mint)] > 0)
-				.map((c) => ({ copier: c, key: entryKey(c.pubkey, mint), entryPrice: entryPrices[entryKey(c.pubkey, mint)] }));
-			if (positions.length === 0) continue; // no RPC call for mints without positions
+				.filter((c) => c.creators.includes(creator.pubkey) && hasEntry(entryKey(c.pubkey, mint)))
+				.map((c) => {
+					const key = entryKey(c.pubkey, mint);
+					return { copier: c, key, entryPrice: getEntryPrice(key)!, recordedAt: getEntryTimestamp(key) };
+				});
+			if (positions.length === 0) continue;
 
 			const price = await getPriceLamportsPerToken(mint);
 			if (price <= 0) continue;
 
-			for (const { copier, key, entryPrice } of positions) {
-
+			for (const { copier, key, entryPrice, recordedAt } of positions) {
 				const lockKey = `${copier.pubkey}:${mint}`;
 				if (sellingInProgress.has(lockKey)) continue;
 
 				try {
 					const balance = await getTokenBalance(copier.pubkey, mint);
 					if (balance === -1 || balance === 0) {
-						// Account absent or zero balance — position may be closed.
-						// Don't clear entry if recorded < 60s ago (RPC lag).
-						if (shouldClearEntry(Date.now(), entryTimestamps[key])) {
-							clearBuyEntry(copier.pubkey, mint);
-						}
+						// Zero/empty balance: clear only after the grace window (RPC lag).
+						clearEntry(copier.pubkey, mint, Date.now(), undefined);
 						continue;
 					}
-					if (balance === -2) {
-						// RPC error — skip without touching entry
-						continue;
-					}
-					if (balance < 0) continue;
+					if (balance === -2 || balance < 0) continue;
 
 					let amountToSell: number | null = null;
 					let reason = "";
@@ -196,7 +140,7 @@ export async function runAutoSellOnce(): Promise<number> {
 						amountToSell = Math.floor(balance);
 						reason = `price>=entry*${policy.sellAtMultiple}`;
 						fullExit = true;
-					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1 && !partialTaken.has(key)) {
+					} else if (policy.sellPercent > 0 && price >= entryPrice * 1.1 && !isPartialTaken(key)) {
 						const amount = Math.floor(balance * policy.sellPercent);
 						if (amount > 0) {
 							amountToSell = amount;
@@ -221,13 +165,8 @@ export async function runAutoSellOnce(): Promise<number> {
 						const result = await executeCopySell(signal, copier, amountToSell);
 						if (result === "executed") {
 							soldCount++;
-							if (reason.startsWith("takeProfit")) {
-								partialTaken.add(key);
-								saveJson(PARTIAL_FILE, [...partialTaken]);
-							}
-							if (fullExit) {
-								clearBuyEntry(copier.pubkey, mint);
-							}
+							if (reason.startsWith("takeProfit")) markPartialTaken(key);
+							if (fullExit) forceClearEntry(copier.pubkey, mint);
 							console.log(`[autoSell] Sold ${amountToSell} of ${mint} for ${copier.pubkey} (${reason}).`);
 						}
 					} finally {
