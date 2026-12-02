@@ -4,7 +4,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { shouldClearEntry, isSellBeforeEntry } from "./signalGuards";
+import { shouldClearEntry, isSellBeforeAnyEntryPure } from "./signalGuards";
 
 const DATA_DIR = path.join(__dirname, "..", "data");
 const ENTRY_FILE = path.join(DATA_DIR, "entryPrices.json");
@@ -45,10 +45,13 @@ export function hasEntry(key: string): boolean {
 	return (entryPrices[key] ?? 0) > 0;
 }
 
-export function recordEntry(key: string, priceLamportsPerToken: number): void {
+export function recordEntry(key: string, priceLamportsPerToken: number, entryBlockTimeMs?: number): void {
 	if (priceLamportsPerToken > 0 && !entryPrices[key]) {
 		entryPrices[key] = priceLamportsPerToken;
-		entryTimestamps[key] = Date.now();
+		// Prefer the creator's buy blockTime (signal.timestamp) over Date.now().
+		// Otherwise a creator sell between their buy and our landing gets
+		// mistaken for "before entry" and is filtered.
+		entryTimestamps[key] = entryBlockTimeMs && entryBlockTimeMs > 0 ? entryBlockTimeMs : Date.now();
 		save(ENTRY_FILE, entryPrices);
 		save(TS_FILE, entryTimestamps);
 	}
@@ -89,10 +92,8 @@ export function isPartialTaken(key: string): boolean {
 
 /** A creator sell predating every known copier entry is not an exit signal. */
 export function isSellBeforeAnyEntry(mint: string, sellBlockTimeMs: number): boolean {
-	if (!(sellBlockTimeMs > 0)) return false;
 	const entries = Object.entries(entryTimestamps)
 		.filter(([k]) => k.endsWith(`:${mint}`))
 		.map(([, v]) => v);
-	if (entries.length === 0) return false;
-	return entries.every((entryMs) => isSellBeforeEntry(sellBlockTimeMs, entryMs));
+	return isSellBeforeAnyEntryPure(sellBlockTimeMs, entries);
 }

@@ -17,6 +17,8 @@ import {
 import * as spl from "@solana/spl-token";
 import bs58 from "bs58";
 import { LockSet } from "./core/locks";
+import { recordPendingSell, hasPendingSellSince, consumePendingSell } from "./core/pendingSells";
+import { recordEntry } from "./core/entryLedger";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
@@ -186,6 +188,65 @@ async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boo
 	return false;
 }
 
+/**
+ * Deferred landing check for bundles that did not confirm within the first
+ * window. Keeps the lock, waits until before blockhash expiry, then verifies
+ * balance; if the buy landed, records the entry and replays any pending sell.
+ */
+function deferredLandingCheck(opts: {
+	signature: string;
+	copier: Copier;
+	mint: PublicKey;
+	tokenProgram: PublicKey;
+	lockKey: string;
+	entryPrice: bigint;
+	creatorBuyBlockTimeMs: number;
+}) {
+	const { copier, mint, tokenProgram, signature } = opts;
+	void (async () => {
+		try {
+			await new Promise((r) => setTimeout(r, 30_000)); // +30s after the 12s window
+			let landed = await confirmLanding(signature, 6000);
+			if (!landed) {
+				const keypair = getCopierKeypairByPubkey(copier.pubkey);
+				if (keypair) {
+					const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
+					const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+					landed = !!bal && BigInt(bal.value.amount) > 0n;
+				}
+			}
+			if (landed) {
+				const price = Number(opts.entryPrice);
+				recordEntry(`${copier.pubkey}:${mint.toBase58()}`, price, opts.creatorBuyBlockTimeMs);
+				console.log(
+					`[copyManager] Buy landed late; entry recorded for ${copier.pubkey.slice(0, 8)}.`,
+				);
+				const pending = consumePendingSell(copier.pubkey, mint.toBase58());
+				if (pending) {
+					console.log(
+						`[copyManager] Replaying pending sell for ${copier.pubkey.slice(0, 8)}.`,
+					);
+					const replaySignal: TradeSignal = {
+						signature: pending.signature,
+						creatorPubkey: pending.creatorPubkey,
+						mint: pending.mint,
+						side: "sell",
+						tokenAmount: pending.tokenAmount,
+						solAmount: pending.solAmount,
+						timestamp: pending.timestamp,
+						status: "approved",
+					};
+					await executeCopySell(replaySignal, copier);
+				}
+			}
+		} catch (e: any) {
+			console.warn("[copyManager] Deferred landing check error:", e?.message ?? e);
+		} finally {
+			executionLocks.release(opts.lockKey);
+		}
+	})();
+}
+
 async function sendBundle(
 	bundledTxns: VersionedTransaction[],
 ): Promise<boolean> {
@@ -241,6 +302,7 @@ export async function executeCopyBuy(
 	}
 	executionLocks.acquire(lockKey);
 	let keepLock = false;
+	let deferLock = false;
 	try {
 	const keypair = getCopierKeypairByPubkey(copier.pubkey);
 	if (!keypair) {
@@ -386,8 +448,8 @@ export async function executeCopyBuy(
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
-			// Bundle may land after the confirmation timeout. For a BUY, tokens arriving proves landing.
-			// that the copier's token balance actually DECREASED (partial or full).
+			// Bundle may land after the confirmation timeout. For a BUY, tokens
+			// arriving proves landing.
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
 				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
@@ -396,16 +458,50 @@ export async function executeCopyBuy(
 					console.log(`[copyManager] Buy landed late (balance confirmed) for ${copier.pubkey.slice(0, 8)}.`);
 				}
 			} catch {}
-			if (!landed) {
-				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
-			}
 		}
 	}
-	if (sent && landed) keepLock = true;
-	else executionLocks.release(lockKey);
+	if (sent && !landed && process.env.PAPER_TRADE !== "true") {
+		// Keep the lock and re-check just before blockhash expiry.
+		deferLock = true;
+		deferredLandingCheck({
+			signature: bs58.encode(tx.signatures[0]!),
+			copier,
+			mint,
+			tokenProgram,
+			lockKey,
+			entryPrice: tokenAmount,
+			creatorBuyBlockTimeMs: signal.timestamp,
+		});
+		console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}; deferred check scheduled.`);
+	}
+	if (sent && landed) {
+		keepLock = true;
+		// Replay a creator sell that arrived before this buy landed.
+		const pending = consumePendingSell(copier.pubkey, signal.mint);
+		if (pending) {
+			console.log(`[copyManager] Replaying pending sell for ${copier.pubkey.slice(0, 8)}.`);
+			const replaySignal: TradeSignal = {
+				signature: pending.signature,
+				creatorPubkey: pending.creatorPubkey,
+				mint: pending.mint,
+				side: "sell",
+				tokenAmount: pending.tokenAmount,
+				solAmount: pending.solAmount,
+				timestamp: pending.timestamp,
+				status: "approved",
+			};
+			void executeCopySell(replaySignal, copier).catch((e: any) =>
+				console.warn("[copyManager] Pending sell replay failed:", e?.message ?? e),
+			);
+		}
+	} else if (!deferLock) {
+		executionLocks.release(lockKey);
+	}
 	return sent && landed ? "executed" : "failed";
 	} finally {
-		if (keepLock) {
+		if (deferLock) {
+			// deferred task owns the lock
+		} else if (keepLock) {
 			executionLocks.releaseAfter(lockKey, 15_000);
 		} else {
 			executionLocks.release(lockKey);
@@ -444,7 +540,21 @@ export async function executeCopySell(
 		const balance = await connection
 			.getTokenAccountBalance(ata)
 			.catch(() => null);
-		if (!balance) {
+		if (!balance || BigInt(balance.value.amount) <= 0n) {
+			// Sell arrived before the buy landed (or nothing held). Remember it so
+			// it can be replayed immediately once the buy confirms.
+			recordPendingSell(copier.pubkey, {
+				signature: signal.signature,
+				creatorPubkey: signal.creatorPubkey,
+				mint: signal.mint,
+				tokenAmount: signal.tokenAmount,
+				solAmount: signal.solAmount,
+				timestamp: signal.timestamp,
+				detectedAt: Date.now(),
+			});
+			console.log(
+				`[copyManager] Sell pending (no balance yet) for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}.`,
+			);
 			return "skipped";
 		}
 		held = BigInt(balance.value.amount);

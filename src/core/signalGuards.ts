@@ -41,3 +41,9 @@ export function isSellBeforeEntry(sellBlockTimeMs: number, entryBlockTimeMs: num
 	if (!entryBlockTimeMs || entryBlockTimeMs <= 0) return false;
 	return sellBlockTimeMs > 0 && sellBlockTimeMs < entryBlockTimeMs;
 }
+
+/** Pure scenario: sell at T+5, creator buy at T, copier landing at T+9 → sell must NOT be filtered. */
+export function isSellBeforeAnyEntryPure(sellBlockTimeMs: number, entryBlockTimesMs: number[]): boolean {
+	if (!(sellBlockTimeMs > 0) || entryBlockTimesMs.length === 0) return false;
+	return entryBlockTimesMs.every((entry) => isSellBeforeEntry(sellBlockTimeMs, entry));
+}

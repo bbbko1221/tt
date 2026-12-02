@@ -62,8 +62,8 @@ export function stopAutoSell(): void {
 	timer = null;
 }
 
-export function recordBuyEntry(copierPubkey: string, mint: string, entryPriceLamportsPerToken: number) {
-	recordEntry(entryKey(copierPubkey, mint), entryPriceLamportsPerToken);
+export function recordBuyEntry(copierPubkey: string, mint: string, entryPriceLamportsPerToken: number, creatorBuyBlockTimeMs?: number) {
+	recordEntry(entryKey(copierPubkey, mint), entryPriceLamportsPerToken, creatorBuyBlockTimeMs);
 }
 
 export function clearBuyEntry(copierPubkey: string, mint: string) {

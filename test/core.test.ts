@@ -7,7 +7,9 @@ import {
 	isPriceDriftTooHigh,
 	shouldClearEntry,
 	isSellBeforeEntry,
+	isSellBeforeAnyEntryPure,
 } from "../src/core/signalGuards";
+import { recordPendingSell, hasPendingSellSince, consumePendingSell } from "../src/core/pendingSells";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -57,6 +59,33 @@ test("sell before entry is filtered, after entry passes", () => {
 	const entry = 1_000;
 	assert.equal(isSellBeforeEntry(900, entry), true);
 	assert.equal(isSellBeforeEntry(1_100, entry), false);
+});
+
+// Scenario: creator buys at T, sells at T+5s, our buy lands at T+9s.
+test("dump at T+5 with creator buy at T must NOT be filtered (entry timestamp = creator buy)", () => {
+	const creatorBuyT = 1_000_000;
+	const creatorSellT = creatorBuyT + 5_000;
+	const landingT = creatorBuyT + 9_000;
+	// entry timestamp is the creator's buy blockTime, not our landing time
+	assert.equal(isSellBeforeAnyEntryPure(creatorSellT, [creatorBuyT]), false);
+	assert.equal(isSellBeforeAnyEntryPure(creatorSellT, [landingT]), true); // old bug behaviour
+});
+
+test("pending sell detected before landing is replayed after landing", () => {
+	const sell = {
+		signature: "sell-before-landing",
+		creatorPubkey: "creator",
+		mint: "mint",
+		tokenAmount: "100",
+		solAmount: "0",
+		timestamp: 1_000_000,
+		detectedAt: 1_005_000,
+	};
+	recordPendingSell("copier", sell);
+	assert.equal(hasPendingSellSince("copier", "mint", 1_000_000), true);
+	const consumed = consumePendingSell("copier", "mint");
+	assert.equal(consumed?.signature, "sell-before-landing");
+	assert.equal(consumePendingSell("copier", "mint"), undefined);
 });
 
 // 4. Approval

@@ -178,7 +178,7 @@ class CopyTradeEngine {
 					executed = true;
 					if (signal.side === "buy") {
 						const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
-						recordBuyEntry(copier.pubkey, signal.mint, entryPrice);
+						recordBuyEntry(copier.pubkey, signal.mint, entryPrice, signal.timestamp);
 					} else if (signal.side === "sell") {
 						clearBuyEntry(copier.pubkey, signal.mint);
 					}
