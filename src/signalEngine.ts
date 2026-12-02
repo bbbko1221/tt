@@ -217,7 +217,7 @@ export function collectInstructions(tx: any): DecodedInstruction[] {
 }
 
 // ---------------- TradeEvent log decoding ----------------
-interface DecodedTradeEvent {
+export interface DecodedTradeEvent {
 	mint: string;
 	user: string;
 	creator: string;

@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { TrackedCreator, TradeSignal, Copier } from "./types";
 
-const DATA_DIR = path.join(__dirname, "data");
+const DATA_DIR = process.env.KOBOLT_DATA_DIR || path.join(__dirname, "data");
 const CREATORS_FILE = path.join(DATA_DIR, "creators.json");
 const COPIERS_FILE = path.join(DATA_DIR, "copiers.json");
 const SIGNALS_FILE = path.join(DATA_DIR, "signals.json");

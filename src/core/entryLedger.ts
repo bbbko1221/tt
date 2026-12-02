@@ -6,7 +6,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { shouldClearEntry, isSellBeforeAnyEntryPure } from "./signalGuards";
 
-const DATA_DIR = path.join(__dirname, "..", "data");
+const DATA_DIR = process.env.KOBOLT_DATA_DIR || path.join(__dirname, "..", "data");
 const ENTRY_FILE = path.join(DATA_DIR, "entryPrices.json");
 const BUY_TIME_FILE = path.join(DATA_DIR, "creatorBuyTimes.json");
 const TS_FILE = path.join(DATA_DIR, "entryTimestamps.json");

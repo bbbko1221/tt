@@ -5,17 +5,18 @@ import * as fs from "fs";
 import * as path from "path";
 
 // Setup env BEFORE requiring modules that read config/jito at import time.
+// Never commit a real/known key: generate a throwaway one per run.
+import bs58 from "bs58";
 delete process.env.PAPER_TRADE;
-process.env.PRIVATE_KEY =
-	"5MM4nsyycuC5yLqjb2yzGux7zAYT2AhXA64XDzsMRFDsJwZpetrTWHE6LaQBYT5uEqYL8qvQHSL9dK6Bv2ov1ipq";
+const TEST_KEYPAIR = Keypair.generate();
+process.env.PRIVATE_KEY = bs58.encode(TEST_KEYPAIR.secretKey);
 process.env.FEE_PAYER_PRIVATE_KEY = process.env.PRIVATE_KEY;
-// jito.ts throws at import without a keypair; provide a dummy one.
-{
-	const authPath = path.join(__dirname, "..", "blockengine.json");
-	if (!fs.existsSync(authPath)) {
-		fs.writeFileSync(authPath, JSON.stringify(Array.from(Keypair.generate().secretKey)));
-	}
-}
+// Isolate all runtime state in a temp dir (no repo files written).
+const TEST_DATA_DIR = fs.mkdtempSync(path.join(require("os").tmpdir(), "kobolt-test-"));
+process.env.KOBOLT_DATA_DIR = TEST_DATA_DIR;
+const authPath = path.join(TEST_DATA_DIR, "blockengine.json");
+fs.writeFileSync(authPath, JSON.stringify(Array.from(Keypair.generate().secretKey)));
+process.env.AUTH_KEYPAIR_PATH = authPath;
 
 const { setRuntimeOverride } = require("../src/core/runtime");
 const { executeCopyBuy, executeCopySell } = require("../src/copyManager");
@@ -76,7 +77,7 @@ function fakeConnection(initialBalance = 0) {
 
 function makeCopier() {
 	const kp = Keypair.generate();
-	const dir = path.join(__dirname, "..", "src", "data", "copierKeypairs");
+	const dir = path.join(TEST_DATA_DIR, "copierKeypairs");
 	fs.mkdirSync(dir, { recursive: true });
 	fs.writeFileSync(path.join(dir, `${kp.publicKey.toBase58()}.json`), JSON.stringify(Array.from(kp.secretKey)));
 	return {
@@ -88,7 +89,7 @@ function makeCopier() {
 	};
 }
 function removeCopier(copier: any) {
-	try { fs.unlinkSync(path.join(__dirname, "..", "src", "data", "copierKeypairs", `${copier.pubkey}.json`)); } catch {}
+	try { fs.unlinkSync(path.join(TEST_DATA_DIR, "copierKeypairs", `${copier.pubkey}.json`)); } catch {}
 }
 
 const buySignal = (ts: number) => ({
@@ -114,11 +115,89 @@ test("fixture: real pump.fun TradeEvent log decodes with correct fields", () => 
 		blockTime: fx.blockTime,
 	});
 	assert.equal(events.length, 1);
-	assert.equal(events[0].isBuy, fx.isBuy);
-	assert.ok(BigInt(events[0].solAmount) > 0n);
-	assert.ok(BigInt(events[0].tokenAmount) > 0n);
-	assert.ok(events[0].mint.length > 30);
-	assert.ok(events[0].user.length > 30);
+	assert.equal(events[0].isBuy, true);
+	assert.equal(events[0].mint, "7Qc8aXhbXgRkoyVJb1scVhGFVJiGGtZBU69kEevMpump");
+	assert.equal(events[0].user, "HRD4TnseEVZhJsHQu2agPdNWSGBmQY5rtbHQTYhCteVq");
+	assert.equal(events[0].creator, "4MUizXRtKDg2cNaLnVX4pfWaqhcMiYqh4BW7Gsggjzhe");
+	assert.equal(events[0].solAmount, "2449382715");
+	assert.equal(events[0].tokenAmount, "60162266929374");
+	assert.equal(events[0].virtualSolReserves, "37446913562");
+	assert.equal(events[0].virtualTokenReserves, "859616906656511");
+});
+
+const ENTRY_FILE = path.join(TEST_DATA_DIR, "entryPrices.json");
+const BUY_TIME_FILE = path.join(TEST_DATA_DIR, "creatorBuyTimes.json");
+async function waitFor(pred: () => boolean, timeoutMs = 1000) {
+	const start = Date.now();
+	while (!pred() && Date.now() - start < timeoutMs) {
+		await new Promise((r) => setTimeout(r, 10));
+	}
+}
+
+test("wiring: sell during in-flight buy (T+5, landing T+9) is replayed after landing", async () => {
+	const conn = fakeConnection(0);
+	const copier = makeCopier();
+	let releaseBuy!: () => void;
+	const gate = new Promise<void>((r) => { releaseBuy = r; });
+	let sendCount = 0;
+	const ata = conn.ataFor(new PublicKey(copier.pubkey));
+	setRuntimeOverride({
+		connection: conn,
+		sendBundle: async () => {
+			sendCount++;
+			if (sendCount === 1) {
+				await gate;
+				conn.setBalance(ata, 5_000_000);
+			}
+			return true;
+		},
+		confirmLanding: async () => true,
+	});
+	try {
+		const buyPromise = executeCopyBuy(buySignal(1_000_000), copier, 1);
+		await waitFor(() => sendCount === 1);
+		const sellResult = await executeCopySell(sellSignal(1_000_005), copier);
+		console.log("DEBUG sellResult", sellResult, "sendCount", sendCount);
+		assert.equal(sellResult, "skipped"); // no balance yet, but buy is in flight
+		releaseBuy();
+		const buyResult = await buyPromise;
+		console.log("DEBUG buyResult", buyResult, "sendCount", sendCount);
+		assert.equal(sendCount, 2); // buy + replayed sell
+	} finally {
+		setRuntimeOverride(null);
+		removeCopier(copier);
+	}
+});
+
+test("wiring: buy landing after the 12s window records entry via deferred check", async () => {
+	const conn = fakeConnection(0);
+	const copier = makeCopier();
+	let confirmCalls = 0;
+	const ata = conn.ataFor(new PublicKey(copier.pubkey));
+	setRuntimeOverride({
+		connection: conn,
+		sendBundle: async () => true,
+		confirmLanding: async () => {
+			confirmCalls++;
+			if (confirmCalls === 1) return false; // initial 12s window fails
+			conn.setBalance(ata, 2_000_000); // landed at +30s
+			return true;
+		},
+		sleep: async () => {}, // skip the 30s wait
+	});
+	try {
+		const result = await executeCopyBuy(buySignal(1_000_000), copier, 1);
+		assert.equal(result, "failed");
+		await new Promise((r) => setTimeout(r, 150));
+		const entries = JSON.parse(fs.readFileSync(ENTRY_FILE, "utf8"));
+		const times = JSON.parse(fs.readFileSync(BUY_TIME_FILE, "utf8"));
+		const key = `${copier.pubkey}:${MINT.toBase58()}`;
+		assert.ok(entries[key] > 0 && entries[key] < 100, `bad entry price ${entries[key]}`);
+		assert.equal(times[key], 1_000_000); // creator's buy blockTime, not landing time
+	} finally {
+		setRuntimeOverride(null);
+		removeCopier(copier);
+	}
 });
 
 test("wiring: buy executes through a simulated connection", async () => {
@@ -153,6 +232,31 @@ test("wiring: zero-balance sell without a buy in flight is skipped, not remember
 		const result = await executeCopySell(sellSignal(1_000_005), copier);
 		assert.equal(result, "skipped");
 		assert.equal(hasPendingSellSince(copier.pubkey, MINT.toBase58(), 1_000_000, 1_000_010), false);
+	} finally {
+		setRuntimeOverride(null);
+		removeCopier(copier);
+	}
+});
+
+test("wiring: early skip (already holds token) releases lock", async () => {
+	const conn = fakeConnection(5_000_000); // already holds tokens
+	const copier = makeCopier();
+	let sendCount = 0;
+	const ata = conn.ataFor(new PublicKey(copier.pubkey));
+	setRuntimeOverride({
+		connection: conn,
+		sendBundle: async () => { sendCount++; return true; },
+		confirmLanding: async () => true,
+	});
+	try {
+		conn.setBalance(ata, 5_000_000);
+		const first = await executeCopyBuy(buySignal(1_000_000), copier, 1);
+		assert.equal(first, "skipped");
+		assert.equal(sendCount, 0);
+		conn.setBalance(ata, 0);
+		const second = await executeCopyBuy(buySignal(1_000_001), copier, 1);
+		assert.equal(second, "executed");
+		assert.equal(sendCount, 1);
 	} finally {
 		setRuntimeOverride(null);
 		removeCopier(copier);

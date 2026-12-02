@@ -35,7 +35,10 @@ import {
 	buildAtaInstruction,
 } from "./pumpIx";
 
-const COPIER_KEYPAIR_DIR = path.join(__dirname, "data", "copierKeypairs");
+const COPIER_KEYPAIR_DIR = path.join(
+	process.env.KOBOLT_DATA_DIR || path.join(__dirname, "data"),
+	"copierKeypairs",
+);
 
 // Accepted slippage for copied trades (basis points). 1000 = 10%.
 const SLIPPAGE_BPS = BigInt(
@@ -176,7 +179,7 @@ async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boo
 	const start = Date.now();
 	while (Date.now() - start < timeoutMs) {
 		try {
-			const res = await connection.getSignatureStatuses([signature]);
+			const res = await rt().connection.getSignatureStatuses([signature]);
 			const status = res?.value?.[0];
 			if (status) {
 				if (status.err) return false;
@@ -504,9 +507,11 @@ export async function executeCopyBuy(
 				timestamp: pending.timestamp,
 				status: "approved",
 			};
-			void executeCopySell(replaySignal, copier).catch((e: any) =>
-				console.warn("[copyManager] Pending sell replay failed:", e?.message ?? e),
-			);
+			try {
+				await executeCopySell(replaySignal, copier);
+			} catch (e: any) {
+				console.warn("[copyManager] Pending sell replay failed:", e?.message ?? e);
+			}
 		}
 	} else if (!deferLock) {
 		executionLocks.release(lockKey);
