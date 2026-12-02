@@ -34,7 +34,15 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 15 tests, 15 pass, 0 fail
+- `npm test` → 19 tests, 19 pass, 0 fail
+
+## Wiring & fixtures (audit #11)
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 16 | Real pump.fun TradeEvent log decodes correctly | 	est/wiring.test.ts:fixture: real pump.fun TradeEvent... | PASS |
+| 17 | Buy executes through a simulated connection | 	est/wiring.test.ts:wiring: buy executes... | PASS |
+| 18 | Zero-balance sell without a buy in flight is skipped | 	est/wiring.test.ts:wiring: zero-balance sell... | PASS |
+| 19 | Early skip releases lock (second buy executes) | 	est/wiring.test.ts:wiring: early skip releases lock... | PASS |
 
 ## Known gaps
 - No integration tests for `/approve` and `/execute` route status codes (helpers are tested, call sites verified by code review, not by supertest).

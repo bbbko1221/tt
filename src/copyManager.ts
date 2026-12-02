@@ -20,6 +20,7 @@ import { LockSet } from "./core/locks";
 import { recordPendingSell, consumePendingSell } from "./core/pendingSells";
 import { recordEntry } from "./core/entryLedger";
 import { lamportsPerToken } from "./core/signalGuards";
+import { getRuntimeOverride, CopyRuntime } from "./core/runtime";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
@@ -189,6 +190,17 @@ async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boo
 	return false;
 }
 
+
+function rt(): CopyRuntime {
+	const o = getRuntimeOverride() ?? {};
+	return {
+		connection: o.connection ?? connection,
+		sendBundle: o.sendBundle ?? sendBundle,
+		confirmLanding: o.confirmLanding ?? confirmLanding,
+		now: o.now ?? Date.now,
+		sleep: o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))),
+	};
+}
 /**
  * Deferred landing check for bundles that did not confirm within the first
  * window. Keeps the lock, waits until before blockhash expiry, then verifies
@@ -204,15 +216,16 @@ function deferredLandingCheck(opts: {
 	creatorBuyBlockTimeMs: number;
 }) {
 	const { copier, mint, tokenProgram, signature } = opts;
+	const conn = rt().connection;
 	void (async () => {
 		try {
-			await new Promise((r) => setTimeout(r, 30_000)); // +30s after the 12s window
-			let landed = await confirmLanding(signature, 6000);
+			await rt().sleep(30_000); // +30s after the 12s window
+			let landed = await rt().confirmLanding(signature, 6000);
 			if (!landed) {
 				const keypair = getCopierKeypairByPubkey(copier.pubkey);
 				if (keypair) {
 					const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
-					const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+					const bal = await conn.getTokenAccountBalance(ata).catch(() => null);
 					landed = !!bal && BigInt(bal.value.amount) > 0n;
 				}
 			}
@@ -295,6 +308,7 @@ export async function executeCopyBuy(
 	copier: Copier,
 	sizingMultiplier = 1,
 ): Promise<CopyResult> {
+	const conn = rt().connection;
 	const lockKey = `${copier.pubkey}:${signal.mint}:buy`;
 	if (executionLocks.has(lockKey)) {
 		console.log(`[copyManager] Buy already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
@@ -339,7 +353,7 @@ export async function executeCopyBuy(
 	}
 	const maxSolCost = allocation + (allocation * SLIPPAGE_BPS) / 10000n;
 
-	const curve = await readBondingCurve(connection, mint);
+	const curve = await readBondingCurve(conn, mint);
 	if (!curve) {
 		console.warn(`[copyManager] Bonding curve not found for ${signal.mint}.`);
 		return "skipped";
@@ -357,14 +371,14 @@ export async function executeCopyBuy(
 		return "skipped";
 	}
 
-	const tokenProgram = await getMintTokenProgram(connection, mint);
+	const tokenProgram = await getMintTokenProgram(conn, mint);
 	const ata = spl.getAssociatedTokenAddressSync(
 		mint,
 		keypair.publicKey,
 		true,
 		tokenProgram,
 	);
-	const existingAccount = await connection
+	const existingAccount = await conn
 		.getTokenAccountBalance(ata)
 		.catch(() => null);
 	if (existingAccount && BigInt(existingAccount.value.amount) > 0n) {
@@ -376,7 +390,7 @@ export async function executeCopyBuy(
 
 	if (process.env.PAPER_TRADE !== "true") {
 		const balance = BigInt(
-			await connection.getBalance(keypair.publicKey, "confirmed"),
+			await conn.getBalance(keypair.publicKey, "confirmed"),
 		);
 		const needed = maxSolCost + (existingAccount ? 0n : ATA_RENT_LAMPORTS);
 		if (balance < needed) {
@@ -387,7 +401,7 @@ export async function executeCopyBuy(
 		}
 	}
 
-	const global = await readPumpGlobal(connection);
+	const global = await readPumpGlobal(conn);
 	const buyIx = buildBuyInstruction({
 		user: keypair.publicKey,
 		mint,
@@ -404,7 +418,7 @@ export async function executeCopyBuy(
 		tokenProgram,
 	);
 
-	const { blockhash } = await connection.getLatestBlockhash();
+	const { blockhash } = await conn.getLatestBlockhash();
 	const message = new TransactionMessage({
 		payerKey: payer.publicKey,
 		recentBlockhash: blockhash,
@@ -416,7 +430,7 @@ export async function executeCopyBuy(
 	if (process.env.PAPER_TRADE !== "true") {
 		// Simulate before sending (real mode only).
 		try {
-			const sim = await connection.simulateTransaction(tx, {
+			const sim = await conn.simulateTransaction(tx, {
 				sigVerify: false,
 				replaceRecentBlockhash: true,
 			});
@@ -443,16 +457,16 @@ export async function executeCopyBuy(
 		return "executed";
 	}
 
-	const sent = await sendBundle([tx]);
+	const sent = await rt().sendBundle([tx]);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
-		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
+		landed = await rt().confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
 			// Bundle may land after the confirmation timeout. For a BUY, tokens
 			// arriving proves landing.
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
-				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
+				const bal = await conn.getTokenAccountBalance(ata).catch(() => null);
 				if (bal && BigInt(bal.value.amount) > 0n) {
 					landed = true;
 					console.log(`[copyManager] Buy landed late (balance confirmed) for ${copier.pubkey.slice(0, 8)}.`);
@@ -514,6 +528,7 @@ export async function executeCopySell(
 	copier: Copier,
 	sellTokenAmount?: number,
 ): Promise<CopyResult> {
+	const conn = rt().connection;
 	const lockKey = `${copier.pubkey}:${signal.mint}:sell`;
 	if (executionLocks.has(lockKey)) {
 		console.log(`[copyManager] Sell already in flight for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}. Skipping.`);
@@ -528,7 +543,7 @@ export async function executeCopySell(
 		return "failed";
 	}
 	const mint = new PublicKey(signal.mint);
-	const tokenProgram = await getMintTokenProgram(connection, mint);
+	const tokenProgram = await getMintTokenProgram(conn, mint);
 	const ata = spl.getAssociatedTokenAddressSync(
 		mint,
 		keypair.publicKey,
@@ -537,7 +552,7 @@ export async function executeCopySell(
 	);
 	let held = 0n;
 	if (process.env.PAPER_TRADE !== "true") {
-		const balance = await connection
+		const balance = await conn
 			.getTokenAccountBalance(ata)
 			.catch(() => null);
 		if (!balance || BigInt(balance.value.amount) <= 0n) {
@@ -556,14 +571,22 @@ export async function executeCopySell(
 				tokenAmount: signal.tokenAmount,
 				solAmount: signal.solAmount,
 				timestamp: signal.timestamp,
-				detectedAt: Date.now(),
+				detectedAt: rt().now(),
 			});
 			console.log(
 				`[copyManager] Sell pending (no balance yet) for ${copier.pubkey.slice(0, 8)} on ${signal.mint.slice(0, 8)}.`,
 			);
-			return "skipped";
+			// Re-read once: the buy may have landed between the two reads.
+			const retry = await conn
+				.getTokenAccountBalance(ata)
+				.catch(() => null);
+			if (!retry || BigInt(retry.value.amount) <= 0n) {
+				return "skipped";
+			}
+			held = BigInt(retry.value.amount);
+		} else {
+			held = BigInt(balance.value.amount);
 		}
-		held = BigInt(balance.value.amount);
 	} else {
 		held = sellTokenAmount && sellTokenAmount > 0 ? BigInt(Math.floor(sellTokenAmount)) : 1000000n;
 	}
@@ -576,7 +599,7 @@ export async function executeCopySell(
 		return "skipped";
 	}
 
-	const curve = await readBondingCurve(connection, mint);
+	const curve = await readBondingCurve(conn, mint);
 	if (!curve) {
 		console.warn(`[copyManager] Bonding curve not found for ${signal.mint}.`);
 		return "skipped";
@@ -608,7 +631,7 @@ export async function executeCopySell(
 		minSolOutput = expected - (expected * SLIPPAGE_BPS) / 10000n;
 	}
 
-	const global = await readPumpGlobal(connection);
+	const global = await readPumpGlobal(conn);
 	const sellIx = buildSellInstruction({
 		user: keypair.publicKey,
 		mint,
@@ -620,7 +643,7 @@ export async function executeCopySell(
 		tokenProgram,
 	});
 
-	const { blockhash } = await connection.getLatestBlockhash();
+	const { blockhash } = await conn.getLatestBlockhash();
 	const message = new TransactionMessage({
 		payerKey: payer.publicKey,
 		recentBlockhash: blockhash,
@@ -631,7 +654,7 @@ export async function executeCopySell(
 
 	if (process.env.PAPER_TRADE !== "true") {
 		try {
-			const sim = await connection.simulateTransaction(tx, {
+			const sim = await conn.simulateTransaction(tx, {
 				sigVerify: false,
 				replaceRecentBlockhash: true,
 			});
@@ -655,16 +678,16 @@ export async function executeCopySell(
 		return "executed";
 	}
 
-	const sent = await sendBundle([tx]);
+	const sent = await rt().sendBundle([tx]);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
-		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
+		landed = await rt().confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
 			// Bundle may land after the confirmation timeout. For a SELL, verify
 			// that the copier's token balance actually DECREASED (partial or full).
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
-				const bal = await connection.getTokenAccountBalance(ata).catch((e: any) => {
+				const bal = await conn.getTokenAccountBalance(ata).catch((e: any) => {
 					const msg = String(e?.message ?? e);
 					// A full exit may close the ATA; account-not-found with a pre-send
 					// positive balance means the sell landed.
