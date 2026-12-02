@@ -50,6 +50,21 @@ const executionLocks = new LockSet();
 // Extra lamports kept on a copier to pay for the token account rent.
 const ATA_RENT_LAMPORTS = 2_100_000n;
 
+// Pump.fun swap fee, in basis points (default 100 = 1%).
+const COPY_TRADE_FEE_BPS = BigInt(
+	Math.max(0, Number(process.env.COPY_TRADE_FEE_BPS ?? 100)),
+);
+
+/**
+ * Estimate the full entry cost in lamports: pump fee on the amount spent,
+ * the Jito tip, and the ATA rent. This is added to the PnL cost basis so a
+ * break-even position is not reported as profitable.
+ */
+function estimateEntryFees(lamportsSpent: bigint): bigint {
+	const pumpFee = (lamportsSpent * COPY_TRADE_FEE_BPS) / 10_000n;
+	return pumpFee + BigInt(JITO_TIP_LAMPORTS) + ATA_RENT_LAMPORTS;
+}
+
 function saveCopierKeypair(keypair: Keypair): string {
 	fs.mkdirSync(COPIER_KEYPAIR_DIR, { recursive: true });
 	const filePath = path.join(COPIER_KEYPAIR_DIR, `${keypair.publicKey}.json`);
@@ -222,8 +237,9 @@ function deferredLandingCheck(opts: {
 	virtualSolAtEntry: bigint;
 	virtualTokenAtEntry: bigint;
 	tokensHeldRaw: bigint;
+	entryFeesLamports: bigint;
 }) {
-	const { copier, mint, tokenProgram, signature, creator, virtualSolAtEntry, virtualTokenAtEntry, tokensHeldRaw } = opts;
+	const { copier, mint, tokenProgram, signature, creator, virtualSolAtEntry, virtualTokenAtEntry, tokensHeldRaw, entryFeesLamports } = opts;
 	const conn = rt().connection;
 	void (async () => {
 		try {
@@ -248,7 +264,8 @@ function deferredLandingCheck(opts: {
 					opts.creatorBuyBlockTimeMs,
 					virtualSolAtEntry,
 					virtualTokenAtEntry,
-					tokensHeldRaw
+					tokensHeldRaw,
+					{ entryFeesLamports },
 				);
 				console.log(
 					`[copyManager] Buy landed late; entry recorded for ${copier.pubkey.slice(0, 8)}.`,
@@ -484,6 +501,7 @@ export async function executeCopyBuy(
 			curve.virtualQuoteReserves,
 			curve.virtualTokenReserves,
 			tokenAmount,
+			{ entryFeesLamports: estimateEntryFees(allocation) },
 		);
 		return "executed";
 	}
@@ -521,6 +539,7 @@ export async function executeCopyBuy(
 			virtualSolAtEntry: curve.virtualQuoteReserves,
 			virtualTokenAtEntry: curve.virtualTokenReserves,
 			tokensHeldRaw: tokenAmount,
+			entryFeesLamports: estimateEntryFees(allocation),
 		});
 		console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}; deferred check scheduled.`);
 	}
@@ -538,6 +557,7 @@ export async function executeCopyBuy(
 			curve.virtualQuoteReserves,
 			curve.virtualTokenReserves,
 			tokenAmount,
+			{ entryFeesLamports: estimateEntryFees(allocation) },
 		);
 		// Replay a creator sell that arrived before this buy landed.
 		const pending = consumePendingSell(copier.pubkey, signal.mint, signal.timestamp);
@@ -699,6 +719,10 @@ export async function executeCopySell(
 		minSolOutput = expectedSolOut - (expectedSolOut * SLIPPAGE_BPS) / 10000n;
 	}
 
+	// Net proceeds after the pump.fun exit fee (ledger realized PnL is net).
+	const exitFee = (expectedSolOut * COPY_TRADE_FEE_BPS) / 10_000n;
+	const netSolOut = expectedSolOut - exitFee;
+
 	const global = await readPumpGlobal(conn);
 	const sellIx = buildSellInstruction({
 		user: keypair.publicKey,
@@ -749,7 +773,7 @@ export async function executeCopySell(
 			new PublicKey(copier.pubkey),
 			new PublicKey(signal.creatorPubkey),
 			mint,
-			expectedSolOut,
+			netSolOut,
 			amountToSell,
 		);
 		return "executed";
@@ -790,7 +814,7 @@ export async function executeCopySell(
 			new PublicKey(copier.pubkey),
 			new PublicKey(signal.creatorPubkey),
 			mint,
-			expectedSolOut,
+			netSolOut,
 			amountToSell,
 		);
 	} else executionLocks.release(lockKey);

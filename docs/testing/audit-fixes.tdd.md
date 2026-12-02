@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 32 tests, 32 pass, 0 fail
+- `npm test` → 43 tests, 43 pass, 0 fail
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
@@ -68,6 +68,23 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 28 | Latency gate skips premature events | `test/position-ledger.test.ts:latency gate skips...` | PASS |
 | 29 | Realized PnL survives close, aggregates per creator | `test/position-ledger.test.ts:realized PnL survives...` | PASS |
 | 30 | Paper buy→revalue→sell accumulates realized PnL end-to-end | `test/wiring.test.ts:paper buy → revalue → sell...` | PASS |
+| 31 | Unrealized PnL is net of the exit fee | `test/position-ledger.test.ts:unrealized is net of the exit fee` | PASS |
+| 32 | Entry fees are added to the cost basis | `test/position-ledger.test.ts:entry fees are added to the cost basis` | PASS |
+| 33 | Realized PnL subtracts prorated entry fees | `test/position-ledger.test.ts:realized PnL subtracts prorated entry fees` | PASS |
+| 34 | Latency shifts the entry fill to the delayed price | `test/backtest-latency.test.ts:latency shifts the entry fill` | PASS |
+| 35 | Latency 0 fills at the creator price | `test/backtest-latency.test.ts:latency 0 fills at the creator price` | PASS |
+| 36 | Higher latency produces a worse fill | `test/backtest-latency.test.ts:higher latency produces a worse fill` | PASS |
+| 37 | Backtest counts entry + exit fees | `test/backtest-latency.test.ts:fees are counted` | PASS |
+| 38 | Open position (no creator sell) is valued unrealized | `test/backtest-latency.test.ts:open position with no creator sell` | PASS |
+| 39 | No fill after latency skips the trade | `test/backtest-latency.test.ts:no fill event after latency` | PASS |
+| 40 | Backtest ignores other users' position transitions | `test/backtest-latency.test.ts:ignores other users` | PASS |
+| 41 | Zero fee yields higher PnL than 100 bps | `test/backtest-latency.test.ts:feeBps 0 yields higher PnL` | PASS |
+
+## Latency-aware backtest (audit #14)
+- `src/backtest-latency.ts`: `simulateMint` / `simulateMints` replay a creator's historical TradeEvents and fill the copier at the curve price `latencySeconds` AFTER each creator trade (the entry price itself is shifted, not just revaluation).
+- Fees are charged on both sides (entry pump fee + tip + rent, exit pump fee) via the same `PositionLedger` accounting as live paper.
+- `npm run backtest:creator -- <creatorPubkey> [latencySeconds] [allocationSol] [mint...]` fetches the last 50 bonding-curve signatures per mint, decodes events, and prints per-trade and aggregate net PnL.
+- Note: the tracked "creator" is the wallet that trades (`TradeEvent.user`), not the mint's creator field; use a wallet from the watchlist.
 
 ## Known gaps
 - No integration tests for `/approve` and `/execute` route status codes (helpers tested, call sites verified by code review, not supertest).

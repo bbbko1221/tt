@@ -217,7 +217,9 @@ test("wiring: paper buy → revalue → sell accumulates realized PnL in the led
 		// allocation 0.05 SOL, entry price 10 lamports/token => 5,000,000 raw tokens
 		assert.equal(pos!.tokensHeld, 5_000_000n);
 
-		// Curve price doubles (10 -> 20 lamports/token): unrealized = +50,000,000 lamports
+		// Curve price doubles (10 -> 20 lamports/token).
+		// Unrealized = value 100,000,000 - exit fee 1,000,000 - basis 52,700,000
+		//             = +46,300,000 (basis includes 2,700,000 entry fees).
 		positionLedger.processEvent({
 			mint: MINT.toBase58(),
 			user: CREATOR.toBase58(),
@@ -231,20 +233,19 @@ test("wiring: paper buy → revalue → sell accumulates realized PnL in the led
 		});
 		assert.equal(
 			positionLedger.getPosition(copierPk, creatorPk, MINT)!.unrealizedLamports,
-			50_000_000n,
+			46_300_000n,
 		);
 
-		// Paper sell: the ledger holds 5,000,000 raw tokens. Selling all of them at
-		// the creator event price (15,000,000/1,000,000 = 15 lamports/token) yields
-		// 75,000,000 lamports; cost basis is 5,000,000 * 10 = 50,000,000.
+		// Paper sell: 5,000,000 raw tokens at 15 lamports/token = 75,000,000 gross.
+		// Exit fee 1% => 74,250,000 net. Cost basis = 50,000,000 + 2,700,000 fees.
 		const sell = { ...sellSignal(1_000_010), solAmount: "15000000" };
 		const r = await executeCopySell(sell, copier);
 		assert.equal(r, "executed");
 		const sum = positionLedger.getCopierSummary(copierPk);
 		assert.equal(sum.totalTrades, 1);
 		assert.equal(sum.winningTrades, 1);
-		// Profit: 75,000,000 received - 50,000,000 cost = +25,000,000 lamports
-		assert.equal(sum.totalRealizedLamports, 25_000_000n);
+		// Net profit: 74,250,000 - 52,700,000 = +21,550,000 lamports
+		assert.equal(sum.totalRealizedLamports, 21_550_000n);
 		// Position closed
 		assert.equal(positionLedger.getPosition(copierPk, creatorPk, MINT), undefined);
 	} finally {
