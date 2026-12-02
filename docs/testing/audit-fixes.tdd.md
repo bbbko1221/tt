@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 43 tests, 43 pass, 0 fail
+- `npm test` → 51 tests, 51 pass, 0 fail
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
@@ -85,6 +85,19 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - Fees are charged on both sides (entry pump fee + tip + rent, exit pump fee) via the same `PositionLedger` accounting as live paper.
 - `npm run backtest:creator -- <creatorPubkey> [latencySeconds] [allocationSol] [mint...]` fetches the last 50 bonding-curve signatures per mint, decodes events, and prints per-trade and aggregate net PnL.
 - Note: the tracked "creator" is the wallet that trades (`TradeEvent.user`), not the mint's creator field; use a wallet from the watchlist.
+
+## Wallet vetting (audit #15)
+- `src/wallet-profile.ts`: `parseProfileInput` (wallet / pump.fun profile URL / UUID), `resolveProfileUuid` (reads the profile page's embedded address), `collectWalletActivity`, `verdictOf`.
+- Verdicts: `copyable` (appears as `TradeEvent.user`), `creator-only` (only as `TradeEvent.creator`), `not-a-trader` (neither).
+- `npm run profile:wallet -- <wallet | pump.fun profile URL>` prints the verdict + evidence before a candidate is added.
+- Motivated by two provided profiles that both resolve to wallets which never sign pump.fun trades and never appear as `user`/`creator` (they trade via V2/V3/Jupiter routers or receive fee distributions).
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 42 | parseProfileInput handles wallet, wallet URL, UUID URL | `test/wallet-profile.test.ts:parses...` | PASS |
+| 43 | verdict copyable / creator-only / not-a-trader | `test/wallet-profile.test.ts:asUser > 0...` etc. | PASS |
+| 44 | collectWalletActivity aggregates signer/user/creator/instructions and skips non-pump txs | `test/wallet-profile.test.ts:aggregates signer/...` | PASS |
+| 45 | a wallet never appearing as user/creator is not copyable | `test/wallet-profile.test.ts:never appears...` | PASS |
 
 ## Known gaps
 - No integration tests for `/approve` and `/execute` route status codes (helpers tested, call sites verified by code review, not supertest).
