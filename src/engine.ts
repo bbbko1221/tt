@@ -10,7 +10,7 @@ import { store, updateSignalStatus } from "./store";
 import { analyzeSignal } from "./aiAnalysis";
 import { assessMint } from "./riskGate";
 import { recordBuyEntry, clearBuyEntry } from "./autoSell";
-import { isApprovalExpired, isPriceDriftTooHigh } from "./core/signalGuards";
+import { isApprovalExpired, isPriceDriftTooHigh, lamportsPerToken } from "./core/signalGuards";
 import { readBondingCurve } from "./pumpIx";
 import { PublicKey } from "@solana/web3.js";
 import { connection } from "./config";
@@ -177,7 +177,7 @@ class CopyTradeEngine {
 				if (result === "executed") {
 					executed = true;
 					if (signal.side === "buy") {
-						const entryPrice = Number(signal.solAmount) / Number(signal.tokenAmount);
+						const entryPrice = lamportsPerToken(signal.solAmount, signal.tokenAmount);
 						recordBuyEntry(copier.pubkey, signal.mint, entryPrice, signal.timestamp);
 					} else if (signal.side === "sell") {
 						clearBuyEntry(copier.pubkey, signal.mint);

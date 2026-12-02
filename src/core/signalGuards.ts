@@ -12,6 +12,14 @@ export const MAX_PRICE_DRIFT_RATIO = 0.15;
 /** Grace period before a zero/empty balance clears an entry (ms). */
 export const ENTRY_CLEAR_GRACE_MS = 60_000;
 
+/** Creator trade price in lamports per raw token unit. */
+export function lamportsPerToken(solAmount: string | number, tokenAmount: string | number): number {
+	const sol = Number(solAmount);
+	const tokens = Number(tokenAmount);
+	if (!(sol > 0) || !(tokens > 0)) return 0;
+	return sol / tokens;
+}
+
 /** Buy too old to act on at detection? */
 export function isBuyStale(now: number, blockTimeMs: number, maxAge = MAX_BUY_AGE_MS): boolean {
 	if (!blockTimeMs || blockTimeMs <= 0) return true;

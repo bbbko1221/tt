@@ -17,8 +17,9 @@ import {
 import * as spl from "@solana/spl-token";
 import bs58 from "bs58";
 import { LockSet } from "./core/locks";
-import { recordPendingSell, hasPendingSellSince, consumePendingSell } from "./core/pendingSells";
+import { recordPendingSell, consumePendingSell } from "./core/pendingSells";
 import { recordEntry } from "./core/entryLedger";
+import { lamportsPerToken } from "./core/signalGuards";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
@@ -199,7 +200,7 @@ function deferredLandingCheck(opts: {
 	mint: PublicKey;
 	tokenProgram: PublicKey;
 	lockKey: string;
-	entryPrice: bigint;
+	entryPrice: number; // lamports per token
 	creatorBuyBlockTimeMs: number;
 }) {
 	const { copier, mint, tokenProgram, signature } = opts;
@@ -216,12 +217,11 @@ function deferredLandingCheck(opts: {
 				}
 			}
 			if (landed) {
-				const price = Number(opts.entryPrice);
-				recordEntry(`${copier.pubkey}:${mint.toBase58()}`, price, opts.creatorBuyBlockTimeMs);
+				recordEntry(`${copier.pubkey}:${mint.toBase58()}`, opts.entryPrice, opts.creatorBuyBlockTimeMs);
 				console.log(
 					`[copyManager] Buy landed late; entry recorded for ${copier.pubkey.slice(0, 8)}.`,
 				);
-				const pending = consumePendingSell(copier.pubkey, mint.toBase58());
+				const pending = consumePendingSell(copier.pubkey, mint.toBase58(), opts.creatorBuyBlockTimeMs);
 				if (pending) {
 					console.log(
 						`[copyManager] Replaying pending sell for ${copier.pubkey.slice(0, 8)}.`,
@@ -469,7 +469,7 @@ export async function executeCopyBuy(
 			mint,
 			tokenProgram,
 			lockKey,
-			entryPrice: tokenAmount,
+			entryPrice: lamportsPerToken(signal.solAmount, signal.tokenAmount),
 			creatorBuyBlockTimeMs: signal.timestamp,
 		});
 		console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}; deferred check scheduled.`);
@@ -477,7 +477,7 @@ export async function executeCopyBuy(
 	if (sent && landed) {
 		keepLock = true;
 		// Replay a creator sell that arrived before this buy landed.
-		const pending = consumePendingSell(copier.pubkey, signal.mint);
+		const pending = consumePendingSell(copier.pubkey, signal.mint, signal.timestamp);
 		if (pending) {
 			console.log(`[copyManager] Replaying pending sell for ${copier.pubkey.slice(0, 8)}.`);
 			const replaySignal: TradeSignal = {
@@ -541,8 +541,14 @@ export async function executeCopySell(
 			.getTokenAccountBalance(ata)
 			.catch(() => null);
 		if (!balance || BigInt(balance.value.amount) <= 0n) {
-			// Sell arrived before the buy landed (or nothing held). Remember it so
-			// it can be replayed immediately once the buy confirms.
+			// Only remember a sell if a buy is genuinely in flight for this pair.
+			// Otherwise an old creator sell would be replayed on a later buy.
+			const buyLock = `${copier.pubkey}:${signal.mint}:buy`;
+			if (!executionLocks.has(buyLock)) {
+				return "skipped";
+			}
+			// Sell arrived before the buy landed. Remember it so it can be
+			// replayed immediately once the buy confirms.
 			recordPendingSell(copier.pubkey, {
 				signature: signal.signature,
 				creatorPubkey: signal.creatorPubkey,
@@ -688,6 +694,7 @@ export async function executeCopySell(
 		}
 	}
 }
+
 
 
 

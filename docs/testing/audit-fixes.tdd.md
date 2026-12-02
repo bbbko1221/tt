@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 13 tests, 13 pass, 0 fail
+- `npm test` → 15 tests, 15 pass, 0 fail
 
 ## Known gaps
 - No integration tests for `/approve` and `/execute` route status codes (helpers are tested, call sites verified by code review, not by supertest).

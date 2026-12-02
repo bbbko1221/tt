@@ -8,7 +8,7 @@ import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
 import {
 	entryKey,
 	getEntryPrice,
-	getEntryTimestamp,
+	getRecordedAt,
 	hasEntry,
 	recordEntry,
 	clearEntry,
@@ -108,7 +108,7 @@ export async function runAutoSellOnce(): Promise<number> {
 				.filter((c) => c.creators.includes(creator.pubkey) && hasEntry(entryKey(c.pubkey, mint)))
 				.map((c) => {
 					const key = entryKey(c.pubkey, mint);
-					return { copier: c, key, entryPrice: getEntryPrice(key)!, recordedAt: getEntryTimestamp(key) };
+					return { copier: c, key, entryPrice: getEntryPrice(key)!, recordedAt: getRecordedAt(key) };
 				});
 			if (positions.length === 0) continue;
 
@@ -184,3 +184,4 @@ export async function runAutoSellOnce(): Promise<number> {
 	}
 	return soldCount;
 }
+

@@ -8,6 +8,7 @@ import {
 	shouldClearEntry,
 	isSellBeforeEntry,
 	isSellBeforeAnyEntryPure,
+	lamportsPerToken,
 } from "../src/core/signalGuards";
 import { recordPendingSell, hasPendingSellSince, consumePendingSell } from "../src/core/pendingSells";
 
@@ -78,14 +79,37 @@ test("pending sell detected before landing is replayed after landing", () => {
 		mint: "mint",
 		tokenAmount: "100",
 		solAmount: "0",
-		timestamp: 1_000_000,
-		detectedAt: 1_005_000,
+		timestamp: 1_000_005,
+		detectedAt: 1_000_009,
 	};
 	recordPendingSell("copier", sell);
-	assert.equal(hasPendingSellSince("copier", "mint", 1_000_000), true);
-	const consumed = consumePendingSell("copier", "mint");
+	assert.equal(hasPendingSellSince("copier", "mint", 1_000_000, 1_000_010), true);
+	const consumed = consumePendingSell("copier", "mint", 1_000_000, 1_000_010);
 	assert.equal(consumed?.signature, "sell-before-landing");
-	assert.equal(consumePendingSell("copier", "mint"), undefined);
+	assert.equal(consumePendingSell("copier", "mint", 1_000_000, 1_000_010), undefined);
+});
+
+test("old creator sell (10:00) is NOT replayed on a later buy (10:30)", () => {
+	const sell = {
+		signature: "old-sell",
+		creatorPubkey: "creator",
+		mint: "mint2",
+		tokenAmount: "100",
+		solAmount: "0",
+		timestamp: 10_000,
+		detectedAt: 10_000,
+	};
+	recordPendingSell("copier", sell);
+	const laterBuy = 1_900_000; // 30 min later
+	assert.equal(hasPendingSellSince("copier", "mint2", laterBuy, laterBuy), false);
+	assert.equal(consumePendingSell("copier", "mint2", laterBuy, laterBuy), undefined);
+});
+
+test("entry price is lamports per raw token, not a token quantity", () => {
+	// 0.01 SOL = 10_000_000 lamports for 1_000_000 raw token units.
+	// A token quantity would be ~1e6-1e13; the price must be small.
+	const price = lamportsPerToken("10000000", "1000000");
+	assert.ok(price > 0 && price < 100, `expected ~10 lamports/raw-token, got ${price}`);
 });
 
 // 4. Approval
