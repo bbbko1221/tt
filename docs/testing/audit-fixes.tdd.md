@@ -34,19 +34,28 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 19 tests, 19 pass, 0 fail
+- `npm test` → 22 tests, 22 pass, 0 fail
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
 |---|---|---|---|
-| 16 | Real pump.fun TradeEvent log decodes correctly | 	est/wiring.test.ts:fixture: real pump.fun TradeEvent... | PASS |
-| 17 | Buy executes through a simulated connection | 	est/wiring.test.ts:wiring: buy executes... | PASS |
-| 18 | Zero-balance sell without a buy in flight is skipped | 	est/wiring.test.ts:wiring: zero-balance sell... | PASS |
-| 19 | Early skip releases lock (second buy executes) | 	est/wiring.test.ts:wiring: early skip releases lock... | PASS |
+| 16 | Real pump.fun TradeEvent log decodes with exact fields (mint, user, sol, token, reserves, creator, fee_bps) | `test/wiring.test.ts:fixture: real pump.fun TradeEvent...` | PASS |
+| 17 | Buy executes through a simulated connection (sendBundle counted) | `test/wiring.test.ts:wiring: buy executes...` | PASS |
+| 18 | Zero-balance sell without a buy in flight is skipped & not remembered | `test/wiring.test.ts:wiring: zero-balance sell...` | PASS |
+| 19 | Early skip (exception) releases lock (second buy executes) | `test/wiring.test.ts:wiring: early skip releases lock...` | PASS |
+| 20 | Sell during in-flight buy (T+5, landing T+9) is replayed after landing | `test/wiring.test.ts:wiring: sell during in-flight buy...` | PASS |
+| 21 | Buy landing after 12s window records entry via deferred check with correct price | `test/wiring.test.ts:wiring: buy landing after the 12s...` | PASS |
+| 22 | Early skip (already holds token) releases lock | `test/wiring.test.ts:wiring: early skip (already holds token)...` | PASS |
+
+## Virtual Position Ledger (audit #12)
+- `src/position-ledger.ts`: PositionLedger class with `recordEntry`, `processEvent`, `recordSell`, `getCopierSummary`, `getCreatorSummary`
+- Latency simulation: `latencySeconds` param on entry; `processEvent` only revalues after `blockTime + latencySeconds`
+- Fee/tip/rent aware: constants for fee_bps (from event), tip, rent per ATA
+- PnL per copier & per creator: totalRealizedSol, winRate%, avgDrawdown, win/loss counts
 
 ## Known gaps
-- No integration tests for `/approve` and `/execute` route status codes (helpers are tested, call sites verified by code review, not by supertest).
+- No integration tests for `/approve` and `/execute` route status codes (helpers tested, call sites verified by code review, not supertest).
 - No live on-chain test (budget: 0.6 SOL, user has no funded copiers yet).
-- **Paper mode validates instruction construction only**: `PAPER_TRADE=true` builds the tx but does not call `simulateTransaction` and has no virtual position ledger. It does NOT validate PnL, stop-loss, or exits. A virtual ledger valued against the bonding curve with simulated fees is still TODO (Phase 0).
+- **Paper mode validates instruction construction only**: `PAPER_TRADE=true` builds the tx but does not call `simulateTransaction`. The `PositionLedger` exists but is not yet wired into `copyManager` execution flow. Wiring it would make paper mode track PnL, stop-loss, and exits.
 - Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.
 - WebSocket detection removed (polling only); no reconnect watchdog.
