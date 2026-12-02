@@ -115,11 +115,6 @@ export function simulateMint(opts: BacktestOptions): BacktestResult {
         { entryFeesLamports: entryFees },
       );
       open = true;
-      // stash the entry price/time for the detail row on exit
-      (ledger.getPosition(copier, creatorKey, mintKey) as any).__entryPrice =
-        entryPrice;
-      (ledger.getPosition(copier, creatorKey, mintKey) as any).__entryTime =
-        fill.blockTime ?? fillTime;
     } else if (ev.user === opts.creator && !ev.isBuy && open) {
       const fillTime = t + opts.latencySeconds;
       const fill = firstEventAtOrAfter(events, fillTime);
@@ -135,8 +130,9 @@ export function simulateMint(opts: BacktestOptions): BacktestResult {
       totalFees += exitFee;
       const net = gross - exitFee;
 
-      const entryPrice = (pos as any).__entryPrice ?? pos.entryPrice;
-      const entryTime = (pos as any).__entryTime ?? pos.entryTimestamp;
+      // The position's own fields hold the fill price/time (no side-channel).
+      const entryPrice = pos.entryPrice;
+      const entryTime = pos.entryTimestamp;
       const closed = ledger.recordSell(copier, creatorKey, mintKey, net, tokensHeld);
       details.push({
         entryPrice,
@@ -156,21 +152,15 @@ export function simulateMint(opts: BacktestOptions): BacktestResult {
     ledger.processEvent(events[events.length - 1]);
   }
 
+  // Single source of truth for trade outcomes: the ledger summary. `details`
+  // is kept for per-trade inspection only.
   const summary = ledger.getCopierSummary(copier);
   return {
     mint,
     tradeCount: details.length,
-    wins: details.filter((d) => d.pnlLamports > 0n).length,
-    losses: details.filter((d) => d.pnlLamports < 0n).length,
-    winRate:
-      details.length > 0
-        ? Number(
-            (
-              (details.filter((d) => d.pnlLamports > 0n).length / details.length) *
-              100
-            ).toFixed(2),
-          )
-        : 0,
+    wins: summary.winningTrades,
+    losses: summary.losingTrades,
+    winRate: summary.winRate,
     totalRealizedLamports: summary.totalRealizedLamports,
     totalUnrealizedLamports: summary.totalUnrealizedLamports,
     totalFeesLamports: totalFees,
