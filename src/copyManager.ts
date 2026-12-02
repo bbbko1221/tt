@@ -24,6 +24,7 @@ import { getRuntimeOverride, CopyRuntime } from "./core/runtime";
 import { Bundle as JitoBundle } from "jito-ts/dist/sdk/block-engine/types.js";
 import { searcherClient } from "./clients/jito";
 import { TradeSignal, Copier } from "./types";
+import { positionLedger } from "./position-ledger";
 import {
 	readBondingCurve,
 	readPumpGlobal,
@@ -217,8 +218,12 @@ function deferredLandingCheck(opts: {
 	lockKey: string;
 	entryPrice: number; // lamports per token
 	creatorBuyBlockTimeMs: number;
+	creator: PublicKey;
+	virtualSolAtEntry: bigint;
+	virtualTokenAtEntry: bigint;
+	tokensHeldRaw: bigint;
 }) {
-	const { copier, mint, tokenProgram, signature } = opts;
+	const { copier, mint, tokenProgram, signature, creator, virtualSolAtEntry, virtualTokenAtEntry, tokensHeldRaw } = opts;
 	const conn = rt().connection;
 	void (async () => {
 		try {
@@ -234,6 +239,17 @@ function deferredLandingCheck(opts: {
 			}
 			if (landed) {
 				recordEntry(`${copier.pubkey}:${mint.toBase58()}`, opts.entryPrice, opts.creatorBuyBlockTimeMs);
+				// Also record in PositionLedger for paper PnL
+				positionLedger.recordEntry(
+					new PublicKey(copier.pubkey),
+					creator,
+					mint,
+					opts.entryPrice,
+					opts.creatorBuyBlockTimeMs,
+					virtualSolAtEntry,
+					virtualTokenAtEntry,
+					tokensHeldRaw
+				);
 				console.log(
 					`[copyManager] Buy landed late; entry recorded for ${copier.pubkey.slice(0, 8)}.`,
 				);
@@ -457,6 +473,18 @@ export async function executeCopyBuy(
 		console.log(
 			`[paper] ${copier.pubkey.slice(0, 8)} would buy ${signal.mint.slice(0, 8)} (mult=${sizingMultiplier}).`,
 		);
+		// Paper fill: assume the buy lands instantly and record the entry so the
+		// ledger is revalued by later TradeEvents on this mint.
+		positionLedger.recordEntry(
+			new PublicKey(copier.pubkey),
+			new PublicKey(signal.creatorPubkey),
+			mint,
+			lamportsPerToken(signal.solAmount, signal.tokenAmount),
+			signal.timestamp,
+			curve.virtualQuoteReserves,
+			curve.virtualTokenReserves,
+			tokenAmount,
+		);
 		return "executed";
 	}
 
@@ -480,6 +508,7 @@ export async function executeCopyBuy(
 	if (sent && !landed && process.env.PAPER_TRADE !== "true") {
 		// Keep the lock and re-check just before blockhash expiry.
 		deferLock = true;
+		const creator = new PublicKey(signal.creatorPubkey);
 		deferredLandingCheck({
 			signature: bs58.encode(tx.signatures[0]!),
 			copier,
@@ -488,11 +517,28 @@ export async function executeCopyBuy(
 			lockKey,
 			entryPrice: lamportsPerToken(signal.solAmount, signal.tokenAmount),
 			creatorBuyBlockTimeMs: signal.timestamp,
+			creator,
+			virtualSolAtEntry: curve.virtualQuoteReserves,
+			virtualTokenAtEntry: curve.virtualTokenReserves,
+			tokensHeldRaw: tokenAmount,
 		});
 		console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}; deferred check scheduled.`);
 	}
 	if (sent && landed) {
 		keepLock = true;
+		// Record position entry for paper PnL tracking.
+		// tokenAmount (raw units) is the copier's actual fill, scaled from the
+		// creator's token/SOL ratio at the copier's allocation.
+		positionLedger.recordEntry(
+			new PublicKey(copier.pubkey),
+			new PublicKey(signal.creatorPubkey),
+			mint,
+			lamportsPerToken(signal.solAmount, signal.tokenAmount),
+			signal.timestamp,
+			curve.virtualQuoteReserves,
+			curve.virtualTokenReserves,
+			tokenAmount,
+		);
 		// Replay a creator sell that arrived before this buy landed.
 		const pending = consumePendingSell(copier.pubkey, signal.mint, signal.timestamp);
 		if (pending) {
@@ -593,7 +639,23 @@ export async function executeCopySell(
 			held = BigInt(balance.value.amount);
 		}
 	} else {
-		held = sellTokenAmount && sellTokenAmount > 0 ? BigInt(Math.floor(sellTokenAmount)) : 1000000n;
+		// Paper mode: sell the amount the virtual ledger says this copier holds,
+		// not an arbitrary default. Falls back to the event amount if unknown.
+		let paperHeld = 0n;
+		try {
+			const pos = positionLedger.getPosition(
+				new PublicKey(copier.pubkey),
+				new PublicKey(signal.creatorPubkey),
+				mint,
+			);
+			if (pos) paperHeld = pos.tokensHeld;
+		} catch {}
+		held =
+			sellTokenAmount && sellTokenAmount > 0
+				? BigInt(Math.floor(sellTokenAmount))
+				: paperHeld > 0n
+					? paperHeld
+					: BigInt(signal.tokenAmount || "0");
 	}
 	let amountToSell =
 		sellTokenAmount && sellTokenAmount > 0
@@ -624,16 +686,17 @@ export async function executeCopySell(
 
 	// Slippage-protected minimum SOL output.
 	let minSolOutput = 0n;
+	let expectedSolOut = 0n; // gross estimate, used for ledger PnL
 	const creatorSolAmount = BigInt(signal.solAmount || "0");
 	const creatorTokenAmount = BigInt(signal.tokenAmount || "0");
 	if (creatorSolAmount > 0n && creatorTokenAmount > 0n) {
-		const expected = (amountToSell * creatorSolAmount) / creatorTokenAmount;
-		minSolOutput = expected - (expected * SLIPPAGE_BPS) / 10000n;
+		expectedSolOut = (amountToSell * creatorSolAmount) / creatorTokenAmount;
+		minSolOutput = expectedSolOut - (expectedSolOut * SLIPPAGE_BPS) / 10000n;
 	} else if (curve.virtualTokenReserves > 0n) {
-		const expected =
+		expectedSolOut =
 			(amountToSell * curve.virtualQuoteReserves) /
 			(curve.virtualTokenReserves + amountToSell);
-		minSolOutput = expected - (expected * SLIPPAGE_BPS) / 10000n;
+		minSolOutput = expectedSolOut - (expectedSolOut * SLIPPAGE_BPS) / 10000n;
 	}
 
 	const global = await readPumpGlobal(conn);
@@ -680,6 +743,15 @@ export async function executeCopySell(
 	}
 
 	if (process.env.PAPER_TRADE === "true") {
+		// Paper fill: record the realized sell against the virtual ledger so the
+		// paper run accumulates real PnL instead of only building instructions.
+		positionLedger.recordSell(
+			new PublicKey(copier.pubkey),
+			new PublicKey(signal.creatorPubkey),
+			mint,
+			expectedSolOut,
+			amountToSell,
+		);
 		return "executed";
 	}
 
@@ -711,8 +783,17 @@ export async function executeCopySell(
 			}
 		}
 	}
-	if (sent && landed) keepLock = true;
-	else executionLocks.release(lockKey);
+	if (sent && landed) {
+		keepLock = true;
+		// Real fill: record realized PnL against the virtual ledger.
+		positionLedger.recordSell(
+			new PublicKey(copier.pubkey),
+			new PublicKey(signal.creatorPubkey),
+			mint,
+			expectedSolOut,
+			amountToSell,
+		);
+	} else executionLocks.release(lockKey);
 	return sent && landed ? "executed" : "failed";
 	} finally {
 		if (keepLock) {

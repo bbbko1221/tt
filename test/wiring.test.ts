@@ -21,6 +21,7 @@ process.env.AUTH_KEYPAIR_PATH = authPath;
 const { setRuntimeOverride } = require("../src/core/runtime");
 const { executeCopyBuy, executeCopySell } = require("../src/copyManager");
 const { decodeTradeEvents } = require("../src/signalEngine");
+const { positionLedger } = require("../src/position-ledger");
 const { TOKEN_PROGRAM_ID } = require("@solana/spl-token");
 
 const PUMP = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
@@ -157,11 +158,9 @@ test("wiring: sell during in-flight buy (T+5, landing T+9) is replayed after lan
 		const buyPromise = executeCopyBuy(buySignal(1_000_000), copier, 1);
 		await waitFor(() => sendCount === 1);
 		const sellResult = await executeCopySell(sellSignal(1_000_005), copier);
-		console.log("DEBUG sellResult", sellResult, "sendCount", sendCount);
 		assert.equal(sellResult, "skipped"); // no balance yet, but buy is in flight
 		releaseBuy();
-		const buyResult = await buyPromise;
-		console.log("DEBUG buyResult", buyResult, "sendCount", sendCount);
+		await buyPromise;
 		assert.equal(sendCount, 2); // buy + replayed sell
 	} finally {
 		setRuntimeOverride(null);
@@ -195,6 +194,61 @@ test("wiring: buy landing after the 12s window records entry via deferred check"
 		assert.ok(entries[key] > 0 && entries[key] < 100, `bad entry price ${entries[key]}`);
 		assert.equal(times[key], 1_000_000); // creator's buy blockTime, not landing time
 	} finally {
+		setRuntimeOverride(null);
+		removeCopier(copier);
+	}
+});
+
+test("wiring: paper buy → revalue → sell accumulates realized PnL in the ledger", async () => {
+	const conn = fakeConnection(0);
+	const copier = makeCopier();
+	const copierPk = new PublicKey(copier.pubkey);
+	const creatorPk = new PublicKey(CREATOR.toBase58());
+	setRuntimeOverride({
+		connection: conn,
+		sendBundle: async () => true,
+		confirmLanding: async () => true,
+	});
+	process.env.PAPER_TRADE = "true";
+	try {
+		await executeCopyBuy(buySignal(1_000_000), copier, 1);
+		const pos = positionLedger.getPosition(copierPk, creatorPk, MINT);
+		assert.ok(pos, "paper buy must record a ledger position");
+		// allocation 0.05 SOL, entry price 10 lamports/token => 5,000,000 raw tokens
+		assert.equal(pos!.tokensHeld, 5_000_000n);
+
+		// Curve price doubles (10 -> 20 lamports/token): unrealized = +50,000,000 lamports
+		positionLedger.processEvent({
+			mint: MINT.toBase58(),
+			user: CREATOR.toBase58(),
+			creator: CREATOR.toBase58(),
+			isBuy: true,
+			tokenAmount: "1000000",
+			solAmount: "20000000",
+			blockTime: 1_000_010,
+			virtualSolReserves: "0",
+			virtualTokenReserves: "0",
+		});
+		assert.equal(
+			positionLedger.getPosition(copierPk, creatorPk, MINT)!.unrealizedLamports,
+			50_000_000n,
+		);
+
+		// Paper sell: the ledger holds 5,000,000 raw tokens. Selling all of them at
+		// the creator event price (15,000,000/1,000,000 = 15 lamports/token) yields
+		// 75,000,000 lamports; cost basis is 5,000,000 * 10 = 50,000,000.
+		const sell = { ...sellSignal(1_000_010), solAmount: "15000000" };
+		const r = await executeCopySell(sell, copier);
+		assert.equal(r, "executed");
+		const sum = positionLedger.getCopierSummary(copierPk);
+		assert.equal(sum.totalTrades, 1);
+		assert.equal(sum.winningTrades, 1);
+		// Profit: 75,000,000 received - 50,000,000 cost = +25,000,000 lamports
+		assert.equal(sum.totalRealizedLamports, 25_000_000n);
+		// Position closed
+		assert.equal(positionLedger.getPosition(copierPk, creatorPk, MINT), undefined);
+	} finally {
+		delete process.env.PAPER_TRADE;
 		setRuntimeOverride(null);
 		removeCopier(copier);
 	}

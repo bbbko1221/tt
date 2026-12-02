@@ -31,12 +31,18 @@ export interface PositionState {
   // Virtual reserves at entry time (from bonding curve state at entry blockTime)
   virtualSolAtEntry: bigint;
   virtualTokenAtEntry: bigint;
+  // How many raw tokens the copier actually bought (for accurate unrealized PnL)
+  tokensHeld: bigint;
   // Latency: how many seconds after creator's buy we should revalue (0 = instant)
   latencySeconds: number;
   // Realized PnL tracking
   realizedLamports: bigint;
   winCount: number;
   lossCount: number;
+  // Sum of all losing trades (negative or zero), for correct avg drawdown
+  lossLamports: bigint;
+  // Current unrealized PnL (lamports), updated by processEvent
+  unrealizedLamports: bigint;
 }
 
 // ── Ledger ─────────────────────────────────────────────────────────────────
@@ -46,22 +52,39 @@ export interface PositionState {
  */
 type PositionKey = string;
 
+interface ClosedStats {
+  realizedLamports: bigint;
+  lossLamports: bigint;
+  winCount: number;
+  lossCount: number;
+}
+
+function emptyStats(): ClosedStats {
+  return { realizedLamports: 0n, lossLamports: 0n, winCount: 0, lossCount: 0 };
+}
+
 export class PositionLedger {
   private positions = new Map<PositionKey, PositionState>();
+  // Aggregate of closed trades, so summaries survive position deletion.
+  private closedByCopier = new Map<string, ClosedStats>();
+  private closedByCreator = new Map<string, ClosedStats>();
 
   /**
    * Record a new entry position when a copier buys into a creator's mint.
    * latencySeconds: if > 0, the position will be revalued only after this many
    * seconds have passed since entryTimestamp (simulating trade execution delay).
+   * tokensHeldRaw: raw token amount the copier received (NOT divided by 10^decimals),
+   *   used to compute accurate unrealized PnL.
    */
   recordEntry(
     copier: PublicKey,
     creator: PublicKey,
     mint: PublicKey,
-    entryPrice: number,
-    entryTimestamp: number,
+    entryPrice: number, // lamports per raw token
+    entryTimestamp: number, // blockTime of the creator's buy
     virtualSolAtEntry: bigint,
     virtualTokenAtEntry: bigint,
+    tokensHeldRaw: bigint,
     latencySeconds: number = 0
   ): void {
     const key = `${creator.toBase58()}:${mint.toBase58()}:${copier.toBase58()}`;
@@ -73,10 +96,13 @@ export class PositionLedger {
       entryTimestamp,
       virtualSolAtEntry,
       virtualTokenAtEntry,
+      tokensHeld: tokensHeldRaw,
       latencySeconds,
       realizedLamports: 0n,
       winCount: 0,
       lossCount: 0,
+      lossLamports: 0n,
+      unrealizedLamports: 0n,
     });
   }
 
@@ -106,52 +132,59 @@ export class PositionLedger {
 
       if (!Number.isNaN(eventPrice)) {
         const pnLPerToken = eventPrice - pos.entryPrice;
-        // Estimate token quantity held from virtual reserves at entry
-        const tokenEstimate =
-          Number(pos.virtualTokenAtEntry) / 1_000_000_000; // rough scale factor
+        // Use actual tokens held by copier (raw units)
+        const tokensHeld = Number(pos.tokensHeld);
         const unrealizedLamports = BigInt(
-          Math.round(pnLPerToken * tokenEstimate * 1_000_000_000)
+          Math.round(pnLPerToken * tokensHeld)
         );
-        // Store unrealized in a temporary field for debugging/inspection;
-        // the ledger tracks only realized PnL via recordSell.
-        // (Subclasses may persist unrealized if needed.)
+        pos.unrealizedLamports = unrealizedLamports;
       }
     }
   }
 
   /**
    * Record a realized sell for a copier/creator/mint position.
-   * Updates realizedLamports, winCount/lossCount, and removes the position.
+   * Updates realizedLamports, winCount/lossCount/lossLamports, and removes the position.
+   *
+   * @param solReceivedLamports  SOL received by copier from the sell, in LAMPORTS (bigint)
+   * @param tokenGivenUpRaw      token amount the copier sold, in RAW units (bigint, NOT divided by decimals)
+   * @returns the closed PositionState, or undefined if no position existed
    */
   recordSell(
     copier: PublicKey,
     creator: PublicKey,
     mint: PublicKey,
-    solReceived: number, // SOL received by copier from the sell
-    tokenGivenUp: number, // token amount the copier sold
-    solPriceAtSell: number // lamports per token at sell time
+    solReceivedLamports: bigint,
+    tokenGivenUpRaw: bigint
   ): PositionState | undefined {
     const key = `${creator.toBase58()}:${mint.toBase58()}:${copier.toBase58()}`;
     const pos = this.positions.get(key);
     if (!pos) return undefined;
 
-    // Lamports received = solReceived * 1_000_000_000
-    const lamportsReceived = BigInt(
-      Math.floor(solReceived * 1_000_000_000)
-    );
-    // Lamports cost basis = tokenGivenUp * entryPrice (lamports per token)
-    const lamportsCost = BigInt(
-      Math.floor(tokenGivenUp * pos.entryPrice)
-    );
+    // Lamports cost basis = tokenGivenUpRaw * entryPrice (lamports per raw token)
+    const lamportsCost = tokenGivenUpRaw * BigInt(Math.round(pos.entryPrice));
 
-    const pnL = lamportsReceived - lamportsCost;
+    const pnL = solReceivedLamports - lamportsCost;
     pos.realizedLamports += pnL;
 
     if (pnL > 0n) {
       pos.winCount++;
     } else if (pnL < 0n) {
       pos.lossCount++;
+      pos.lossLamports += pnL; // pnL is negative
     }
+
+    // Accumulate closed-trade stats before deleting, so summaries retain them.
+    const accumulate = (store: Map<string, ClosedStats>, k: string) => {
+      const s = store.get(k) ?? emptyStats();
+      s.realizedLamports += pnL;
+      if (pnL < 0n) s.lossLamports += pnL;
+      if (pnL > 0n) s.winCount++;
+      else if (pnL < 0n) s.lossCount++;
+      store.set(k, s);
+    };
+    accumulate(this.closedByCopier, copier.toBase58());
+    accumulate(this.closedByCreator, creator.toBase58());
 
     // Remove position after realized sell (position closed)
     const closed = this.positions.delete(key);
@@ -178,72 +211,67 @@ export class PositionLedger {
 
   /** Compute PnL summary for a copier across all creators. */
   getCopierSummary(copier: PublicKey) {
-    const positions = Array.from(this.positions.values()).filter(
-      (p) => p.copier.toBase58() === copier.toBase58()
+    return this.buildSummary(
+      Array.from(this.positions.values()).filter(
+        (p) => p.copier.toBase58() === copier.toBase58()
+      ),
+      this.closedByCopier.get(copier.toBase58()) ?? emptyStats(),
     );
-
-    let totalRealizedLamports = 0n;
-    let totalWins = 0;
-    let totalLosses = 0;
-    let totalTrades = 0;
-
-    for (const pos of positions) {
-      totalRealizedLamports += pos.realizedLamports;
-      totalWins += pos.winCount;
-      totalLosses += pos.lossCount;
-      totalTrades += pos.winCount + pos.lossCount;
-    }
-
-    const winRate = totalTrades > 0 ? (totalWins / totalTrades) * 100 : 0;
-    const totalLamports = Number(totalRealizedLamports) / 1_000_000_000; // SOL
-    // Average drawdown: mean absolute loss per losing trade
-    const averageDrawdown =
-      totalLosses > 0 ? Math.abs(Number(totalRealizedLamports)) / totalLosses : 0;
-
-    return {
-      totalRealizedSol: totalLamports.toFixed(4),
-      totalTrades,
-      winRate: Number(winRate.toFixed(2)),
-      averageDrawdown: Number(averageDrawdown.toFixed(2)),
-      losingTrades: totalLosses,
-      winningTrades: totalWins,
-      totalRealizedLamports,
-    };
   }
 
   /** Compute PnL summary for a creator across all copiers. */
   getCreatorSummary(creator: PublicKey) {
-    const positions = Array.from(this.positions.values()).filter(
-      (p) => p.creator.toBase58() === creator.toBase58()
+    return this.buildSummary(
+      Array.from(this.positions.values()).filter(
+        (p) => p.creator.toBase58() === creator.toBase58()
+      ),
+      this.closedByCreator.get(creator.toBase58()) ?? emptyStats(),
     );
+  }
 
-    let totalRealizedLamports = 0n;
-    let totalWins = 0;
-    let totalLosses = 0;
-    let totalTrades = 0;
+  private buildSummary(open: PositionState[], closed: ClosedStats) {
+    let totalRealizedLamports = closed.realizedLamports;
+    let totalUnrealizedLamports = 0n;
+    let totalLossLamports = closed.lossLamports;
+    let totalWins = closed.winCount;
+    let totalLosses = closed.lossCount;
 
-    for (const pos of positions) {
+    for (const pos of open) {
       totalRealizedLamports += pos.realizedLamports;
+      totalUnrealizedLamports += pos.unrealizedLamports;
+      totalLossLamports += pos.lossLamports;
       totalWins += pos.winCount;
       totalLosses += pos.lossCount;
-      totalTrades += pos.winCount + pos.lossCount;
     }
 
+    const totalTrades = totalWins + totalLosses;
     const winRate = totalTrades > 0 ? (totalWins / totalTrades) * 100 : 0;
-    const totalLamports = Number(totalRealizedLamports) / 1_000_000_000; // SOL
+    const totalRealizedSol = Number(totalRealizedLamports) / 1_000_000_000;
+    const totalUnrealizedSol = Number(totalUnrealizedLamports) / 1_000_000_000;
+    // Average drawdown: mean absolute loss per losing trade (uses lossLamports,
+    // the sum of losing trades only — NOT the net PnL).
     const averageDrawdown =
-      totalLosses > 0 ? Math.abs(Number(totalRealizedLamports)) / totalLosses : 0;
+      totalLosses > 0
+        ? Math.abs(Number(totalLossLamports)) / totalLosses / 1_000_000_000
+        : 0;
 
     return {
-      totalRealizedSol: totalLamports.toFixed(4),
+      totalRealizedSol: totalRealizedSol.toFixed(4),
+      totalUnrealizedSol: totalUnrealizedSol.toFixed(4),
       totalTrades,
       winRate: Number(winRate.toFixed(2)),
-      averageDrawdown: Number(averageDrawdown.toFixed(2)),
+      averageDrawdown: Number(averageDrawdown.toFixed(4)),
       losingTrades: totalLosses,
       winningTrades: totalWins,
       totalRealizedLamports,
+      totalUnrealizedLamports,
+      totalLossLamports,
     };
   }
 }
+
+/** Shared singleton so copyManager (entries/exits) and signalEngine (revaluation)
+ *  write to and read from the same ledger. */
+export const positionLedger = new PositionLedger();
 
 export default PositionLedger;

@@ -7,6 +7,7 @@ import { TrackedCreator, TradeSignal } from "./types";
 import { TRADE_EVENT_DISC, DISC } from "./pumpIx";
 import { isBuyStale } from "./core/signalGuards";
 import { isSellBeforeAnyEntry } from "./core/entryLedger";
+import { positionLedger } from "./position-ledger";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -340,6 +341,9 @@ async function processSignature(
 		// Primary: TradeEvent logs
 		for (const ev of decodeTradeEvents(tx)) {
 			if (ev.mint !== mint) continue;
+			// Revalue any open virtual positions for this mint with the post-trade
+			// curve price, then emit a signal only for the tracked creator's trades.
+			positionLedger.processEvent(ev);
 			if (ev.user !== creatorPubkey) continue;
 			push(ev.isBuy ? "buy" : "sell", ev.tokenAmount, ev.solAmount, ev.blockTime);
 		}

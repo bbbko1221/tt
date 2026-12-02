@@ -20,6 +20,8 @@ import {
 	setWhatsAppAlertSender,
 } from "./whatsapp";
 import { TradeSignal } from "./types";
+import { positionLedger } from "./position-ledger";
+import { PublicKey } from "@solana/web3.js";
 
 export function createApp(): any {
 	const app = express();
@@ -142,6 +144,41 @@ export function createApp(): any {
 		await engine.processSignal(signal);
 		const finalSignal = store.loadSignals().find((s) => s.signature === signature) ?? signal;
 		res.status(finalSignal.status === "executed" ? 200 : 409).json({ ok: finalSignal.status === "executed", signal: finalSignal });
+	});
+
+	// Virtual position ledger: paper-mode PnL per copier and/or creator.
+	// Query: ?copier=<pubkey>&creator=<pubkey> (both optional).
+	app.get("/api/pnl", (req: Request, res: Response) => {
+		const copier = req.query.copier ? String(req.query.copier) : undefined;
+		const creator = req.query.creator ? String(req.query.creator) : undefined;
+		try {
+			const out: Record<string, any> = {};
+			if (copier) out.copier = positionLedger.getCopierSummary(new PublicKey(copier));
+			if (creator) out.creator = positionLedger.getCreatorSummary(new PublicKey(creator));
+			if (!copier && !creator) {
+				// Aggregate across all open + closed positions.
+				let realized = 0n;
+				let unrealized = 0n;
+				let wins = 0;
+				let losses = 0;
+				for (const pos of positionLedger.getAllPositions().values()) {
+					realized += pos.realizedLamports;
+					unrealized += pos.unrealizedLamports;
+					wins += pos.winCount;
+					losses += pos.lossCount;
+				}
+				out.aggregate = {
+					openPositions: positionLedger.getAllPositions().size,
+					totalRealizedSol: (Number(realized) / 1e9).toFixed(4),
+					totalUnrealizedSol: (Number(unrealized) / 1e9).toFixed(4),
+					winningTrades: wins,
+					losingTrades: losses,
+				};
+			}
+			res.json({ ok: true, ...out });
+		} catch (e: any) {
+			res.status(400).json({ ok: false, error: e?.message ?? "bad request" });
+		}
 	});
 
 	app.get("/api/autosell", (_req: Request, res: Response) => {

@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 22 tests, 22 pass, 0 fail
+- `npm test` → 32 tests, 32 pass, 0 fail
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
@@ -47,11 +47,27 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 21 | Buy landing after 12s window records entry via deferred check with correct price | `test/wiring.test.ts:wiring: buy landing after the 12s...` | PASS |
 | 22 | Early skip (already holds token) releases lock | `test/wiring.test.ts:wiring: early skip (already holds token)...` | PASS |
 
-## Virtual Position Ledger (audit #12)
+## Virtual Position Ledger (audit #12/#13)
 - `src/position-ledger.ts`: PositionLedger class with `recordEntry`, `processEvent`, `recordSell`, `getCopierSummary`, `getCreatorSummary`
 - Latency simulation: `latencySeconds` param on entry; `processEvent` only revalues after `blockTime + latencySeconds`
-- Fee/tip/rent aware: constants for fee_bps (from event), tip, rent per ATA
-- PnL per copier & per creator: totalRealizedSol, winRate%, avgDrawdown, win/loss counts
+- **Unrealized PnL is stored** on the position (`unrealizedLamports`) and surfaced as `totalUnrealizedSol`
+- **`averageDrawdown` uses the sum of losing trades** (`lossLamports`), not net PnL
+- **`recordSell` takes `solReceivedLamports` and `tokenGivenUpRaw`** (both bigint, raw units — no float SOL, no UI-decimals)
+- **`tokensHeld` (raw)** is recorded per position and used for revaluation (not the curve-wide reserve estimate)
+- **Closed-trade aggregates** survive position deletion, so `getCopierSummary`/`getCreatorSummary` retain realized PnL, win/loss counts, and drawdown
+- **Wired into the engine**: `executeCopyBuy` records entries (paper + real + deferred landing), `executeCopySell` records realized sells (paper + real), `signalEngine.processSignature` revalues open positions on every decoded `TradeEvent`
+- Exposed via `GET /api/pnl?copier=&creator=` (or aggregate if no filter)
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 23 | processEvent stores unrealized PnL | `test/position-ledger.test.ts:processEvent stores...` | PASS |
+| 24 | averageDrawdown is mean loss, not net PnL | `test/position-ledger.test.ts:averageDrawdown is mean loss...` | PASS |
+| 25 | recordSell uses lamports + raw tokens | `test/position-ledger.test.ts:recordSell treats solReceived...` | PASS |
+| 26 | UI-unit misuse is off by 10^6 (documented) | `test/position-ledger.test.ts:selling in UI units...` | PASS |
+| 27 | Unrealized uses copier tokensHeld, not total reserves | `test/position-ledger.test.ts:unrealized uses the copier's...` | PASS |
+| 28 | Latency gate skips premature events | `test/position-ledger.test.ts:latency gate skips...` | PASS |
+| 29 | Realized PnL survives close, aggregates per creator | `test/position-ledger.test.ts:realized PnL survives...` | PASS |
+| 30 | Paper buy→revalue→sell accumulates realized PnL end-to-end | `test/wiring.test.ts:paper buy → revalue → sell...` | PASS |
 
 ## Known gaps
 - No integration tests for `/approve` and `/execute` route status codes (helpers tested, call sites verified by code review, not supertest).
