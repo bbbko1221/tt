@@ -386,8 +386,8 @@ export async function executeCopyBuy(
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
-			// Bundle may land after the confirmation timeout. Check the copier's
-			// token balance: if tokens arrived, treat as landed (protects entry).
+			// Bundle may land after the confirmation timeout. For a BUY, tokens arriving proves landing.
+			// that the copier's token balance actually DECREASED (partial or full).
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
 				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
@@ -397,7 +397,7 @@ export async function executeCopyBuy(
 				}
 			} catch {}
 			if (!landed) {
-				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+				console.warn(`[copyManager] Sell not confirmed for ${copier.pubkey.slice(0, 8)}.`);
 			}
 		}
 	}
@@ -544,18 +544,18 @@ export async function executeCopySell(
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await confirmLanding(bs58.encode(tx.signatures[0]!));
 		if (!landed) {
-			// Bundle may land after the confirmation timeout. Check the copier's
-			// token balance: if tokens arrived, treat as landed (protects entry).
+			// Bundle may land after the confirmation timeout. For a SELL, verify
+			// that the copier's token balance actually DECREASED (partial or full).
 			try {
 				const ata = spl.getAssociatedTokenAddressSync(mint, keypair.publicKey, true, tokenProgram);
 				const bal = await connection.getTokenAccountBalance(ata).catch(() => null);
-				if (bal && BigInt(bal.value.amount) > 0n) {
+				if (bal && BigInt(bal.value.amount) < held) {
 					landed = true;
-					console.log(`[copyManager] Buy landed late (balance confirmed) for ${copier.pubkey.slice(0, 8)}.`);
+					console.log(`[copyManager] Sell landed late (balance decreased) for ${copier.pubkey.slice(0, 8)}.`);
 				}
 			} catch {}
 			if (!landed) {
-				console.warn(`[copyManager] Buy not confirmed for ${copier.pubkey.slice(0, 8)}.`);
+				console.warn(`[copyManager] Sell not confirmed for ${copier.pubkey.slice(0, 8)}.`);
 			}
 		}
 	}

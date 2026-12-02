@@ -5,7 +5,8 @@ import { fetchTransactionJson, RpcRateLimitError } from "./rpc";
 import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
 import { TRADE_EVENT_DISC, DISC } from "./pumpIx";
-import { isBuyStale, isSellBeforeEntry } from "./core/signalGuards";
+import { isBuyStale } from "./core/signalGuards";
+import { isSellBeforeAnyEntry } from "./autoSell";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -296,6 +297,11 @@ async function processSignature(
 			// Reject stale BUY signals (replay protection).
 			if (side === "buy" && isBuyStale(Date.now(), blockTime * 1000)) {
 				console.log(`[signalEngine] Skipping stale buy ${signature.slice(0, 10)}.`);
+				return;
+			}
+			// Coincidence filter: a creator sell predating our entry is not an exit signal.
+			if (side === "sell" && isSellBeforeAnyEntry(mint, blockTime * 1000)) {
+				console.log(`[signalEngine] Skipping sell ${signature.slice(0, 10)} (before copier entry).`);
 				return;
 			}
 			// For sells on first poll (no cursor): skip if older than engine start.

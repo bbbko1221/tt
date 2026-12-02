@@ -136,7 +136,8 @@ export function createApp(): any {
 		// Replay/drift guards now live in engine.processSignal (all routes).
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
-		res.json({ ok: true, signal });
+		const finalSignal = store.loadSignals().find((s) => s.signature === signature) ?? signal;
+		res.json({ ok: finalSignal.status === "executed", signal: finalSignal });
 	});
 
 	app.get("/api/autosell", (_req: Request, res: Response) => {
@@ -221,7 +222,8 @@ export function createApp(): any {
 		}
 		updateSignalStatus(signature, "processing");
 		await engine.processSignal(signal);
-		res.json({ ok: true, signal });
+		const finalSignal = store.loadSignals().find((s) => s.signature === signature) ?? signal;
+		res.json({ ok: finalSignal.status === "executed", signal: finalSignal });
 	});
 
 	app.post("/api/whatsapp", async (req: Request, res: Response) => {

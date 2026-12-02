@@ -5,7 +5,7 @@ import { getCopiers, executeCopySell, getCopierKeypairByPubkey } from "./copyMan
 import { store } from "./store";
 import { TradeSignal } from "./types";
 import { getMintTokenProgram, readBondingCurve } from "./pumpIx";
-import { shouldClearEntry } from "./core/signalGuards";
+import { shouldClearEntry, isSellBeforeEntry } from "./core/signalGuards";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -47,6 +47,16 @@ const partialTaken: Set<string> = new Set(loadJson(PARTIAL_FILE, [] as string[])
 
 export function getAutoSellPolicy(): AutoSellPolicy {
 	return policy;
+}
+
+/** True if a creator sell happened before any known copier entry on this mint. */
+export function isSellBeforeAnyEntry(mint: string, sellBlockTimeMs: number): boolean {
+	if (!(sellBlockTimeMs > 0)) return false;
+	const entries = Object.entries(entryTimestamps)
+		.filter(([k]) => k.endsWith(`:${mint}`))
+		.map(([, v]) => v);
+	if (entries.length === 0) return false;
+	return entries.every((entryMs) => isSellBeforeEntry(sellBlockTimeMs, entryMs));
 }
 
 export function setAutoSellPolicy(p: Partial<AutoSellPolicy>): void {

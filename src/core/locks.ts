@@ -4,6 +4,7 @@
  */
 export class LockSet {
 	private readonly locks = new Map<string, number>();
+	private readonly generations = new Map<string, number>();
 
 	has(key: string): boolean {
 		return this.locks.has(key);
@@ -19,18 +20,20 @@ export class LockSet {
 	/** Release immediately. */
 	release(key: string): void {
 		this.locks.delete(key);
+		this.generations.delete(key);
 	}
 
-	/** Release after a TTL (used only after a successful, landed trade). */
+	/** Keep the lock held, then auto-release after ttlMs. */
 	releaseAfter(key: string, ttlMs: number): void {
-		this.locks.delete(key);
-		// Re-acquire for the TTL window, then auto-release.
-		this.locks.set(key, Date.now());
+		const generation = Date.now() + Math.random();
+		this.generations.set(key, generation);
 		const t = setTimeout(() => {
 			// Only release if this exact generation is still present.
-			this.locks.delete(key);
+			if (this.generations.get(key) === generation) {
+				this.generations.delete(key);
+				this.locks.delete(key);
+			}
 		}, ttlMs);
-		// Avoid keeping the process alive just for the lock.
 		if (typeof t.unref === "function") t.unref();
 	}
 }
