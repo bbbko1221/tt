@@ -458,12 +458,20 @@ async function main() {
     let realized = 0n;
     let feesTotal = 0n;
     let used = 0;
-    let skipped = 0;
+    let skippedMissing = 0; // buy/sell trade not found in the decoded set
+    let skippedStale = 0; // latency >= round-trip duration (not copyable)
+    let skippedInvalid = 0; // invalid/zero price
     for (const trip of trips) {
       const buy = tradeBySigSide.get(`${trip.buySig}:b`);
       const sell = tradeBySigSide.get(`${trip.sellSig}:s`);
       if (!buy || !sell) {
-        skipped++;
+        skippedMissing++;
+        continue;
+      }
+      const duration = Math.max(0, sell.blockTime - buy.blockTime);
+      if (duration <= 0 || latencySeconds >= duration) {
+        // The executor's round-trip is over before our fill could land.
+        skippedStale++;
         continue;
       }
       const r = simulateFastRoundTrip({
@@ -477,7 +485,7 @@ async function main() {
         allocationLamports,
       });
       if (!r) {
-        skipped++;
+        skippedInvalid++;
         continue;
       }
       used++;
@@ -491,8 +499,11 @@ async function main() {
     }
     cache.save();
     console.log(
-      `\n(fast model: entry interpolated between the executor's buy and sell; exit = executor sell; ` +
-        `skipped ${skipped} trips with missing/invalid prices)`,
+      `\n(fast model: entry interpolated between the executor's buy and sell; exit = executor sell)`,
+    );
+    console.log(
+      `skipped: ${skippedStale} latency>=duration (not copyable), ` +
+        `${skippedMissing} missing trade, ${skippedInvalid} invalid price`,
     );
     printResults(allPnl, realized, 0n, feesTotal, used);
     return;

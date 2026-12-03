@@ -191,10 +191,16 @@ export interface FastTradeResult {
  *   entryFill = buyPrice + (sellPrice - buyPrice) * (latency / duration)
  *   exitFill  = sellPrice
  *
- * If latency >= duration, the copier would enter after the executor exited, so
- * the entry is priced at sellPrice. This captures the core latency cost (a late
- * entry gives up part of the move) without any per-interval RPC calls. It
- * assumes linear price movement and no market impact.
+ * If latency >= duration, the copier would not have landed a buy before the
+ * executor already sold: there is no meaningful entry to simulate, so the
+ * round-trip is skipped (returns null) rather than priced at sellPrice. Pricing
+ * it at sellPrice would silently turn "signal too stale to copy" into "trade
+ * that loses by construction" for every executor round-trip shorter than the
+ * configured latency, which biases the whole sample toward losses.
+ *
+ * This captures the core latency cost (a late entry gives up part of the move)
+ * without any per-interval RPC calls. It assumes linear price movement and no
+ * market impact.
  */
 export function simulateFastRoundTrip(params: {
   trip: FastRoundTrip;
@@ -208,7 +214,14 @@ export function simulateFastRoundTrip(params: {
   if (!(trip.buyPrice > 0) || !(trip.sellPrice > 0)) return null;
 
   const duration = Math.max(0, trip.sellTime - trip.buyTime);
-  const frac = duration > 0 ? Math.min(1, latencySeconds / duration) : 1;
+  // If the round-trip is already over (or exactly over) by the time our
+  // latency has elapsed, there is nothing left to copy: the creator sold
+  // before we could have landed a buy. Treat this as "not copyable at this
+  // latency", not as a trade that executes at the exit price and loses by
+  // construction. Only interpolate when latency strictly fits inside the
+  // round-trip.
+  if (duration <= 0 || latencySeconds >= duration) return null;
+  const frac = latencySeconds / duration;
   const entryPrice = trip.buyPrice + (trip.sellPrice - trip.buyPrice) * frac;
   const exitPrice = trip.sellPrice;
   if (!(entryPrice > 0) || !Number.isFinite(entryPrice)) return null;

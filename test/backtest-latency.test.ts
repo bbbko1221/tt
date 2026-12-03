@@ -182,13 +182,20 @@ test("fast: latency 5s on a 10s round-trip interpolates the entry to 3", () => {
   assert.equal(r.pnlLamports, 6_666_667n);
 });
 
-test("fast: latency >= duration enters at the exit price (no edge left)", () => {
+test("fast: latency >= duration is not copyable (null, no synthetic loss)", () => {
   for (const latency of [10, 20]) {
-    const r = simulateFastRoundTrip({ ...fastBase, latencySeconds: latency })!;
-    assert.equal(r.entryPrice, 4, `latency=${latency}`);
-    // tokens = 5,000,000; gross = 20,000,000; pnl = 0
-    assert.equal(r.pnlLamports, 0n, `latency=${latency}`);
+    assert.equal(
+      simulateFastRoundTrip({ ...fastBase, latencySeconds: latency }),
+      null,
+      `latency=${latency} must not produce a trade`,
+    );
   }
+});
+
+test("fast: latency just below duration still interpolates", () => {
+  const r = simulateFastRoundTrip({ ...fastBase, latencySeconds: 9 })!;
+  // entry = 2 + (4-2)*0.9 = 3.8
+  assert.ok(Math.abs(r.entryPrice - 3.8) < 1e-9, `entry ${r.entryPrice}`);
 });
 
 test("fast: a losing round-trip becomes less bad with latency (enters lower)", () => {
