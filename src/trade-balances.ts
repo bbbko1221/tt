@@ -1,26 +1,36 @@
 /**
- * Derive a trade's fill price from a transaction's balance deltas instead of
- * trusting the TradeEvent's relative fields.
+ * Derive trades from a transaction's balance deltas instead of trusting the
+ * TradeEvent's relative fields.
  *
- * Some pump.fun events (notably routed Jupiter/MultiHop trades, and newer event
- * layouts) decode with `solAmount = 0` and `virtualSolReserves = 0`, which makes
- * the event-derived price zero. The balances are authoritative:
- *
+ * Balances are authoritative:
  *   tokenDelta = post(wallet's token account for mint) - pre(...)
- *   solDelta   = post(curve account) - pre(curve account)   (fallback: wallet SOL)
+ *   solDelta   = wallet lamport delta (preferred) or curve lamport delta
  *   price      = |solDelta| / |tokenDelta|   (lamports per raw token)
  *   isBuy      = tokenDelta > 0
  *
- * This is pure and works on the raw `getTransaction` JSON.
+ * Two safety signals are exposed so the caller can exclude ambiguous trades:
+ * - `preTok`: the wallet's token balance for this mint BEFORE the tx. A non-zero
+ *   value on the first observed buy means the position pre-dates the window.
+ * - `multiMint`: the tx changed more than one of the wallet's token balances.
+ *   That is a token->token swap or a multi-token buy, where the wallet's SOL
+ *   delta cannot be attributed to a single mint. Such trades must be excluded.
  */
 
 export interface DerivedTrade {
   mint: string;
   isBuy: boolean;
   blockTime: number;
-  price: number; // lamports per raw token
+  price: number; // lamports per raw token (NaN when not attributable)
   tokenDelta: bigint; // signed raw token delta for the wallet
-  solDelta: bigint; // signed lamport delta of the curve (or wallet)
+  solDelta: bigint; // signed lamport delta (wallet preferred)
+  preTok: bigint; // wallet token balance before the tx
+  multiMint: boolean;
+}
+
+interface MintDelta {
+  pre: bigint;
+  post: bigint;
+  delta: bigint;
 }
 
 function absBig(x: bigint): bigint {
@@ -30,8 +40,7 @@ function absBig(x: bigint): bigint {
 /**
  * Full account list aligned with meta.preBalances/postBalances.
  * v0 transactions put dynamically-loaded accounts in meta.loadedAddresses
- * (writable then readonly), AFTER the static message keys. Reading only
- * message.accountKeys misaligns every balance index for v0 txs.
+ * (writable then readonly), AFTER the static message keys.
  */
 function accountKeys(tx: any): string[] {
   const staticKeys = (tx?.transaction?.message?.accountKeys ?? []).map(
@@ -45,11 +54,69 @@ function accountKeys(tx: any): string[] {
   ];
 }
 
+/** Per-mint token deltas for the wallet within a tx. */
+function walletMintDeltas(tx: any, wallet: string): Map<string, MintDelta> {
+  const meta = tx?.meta;
+  const out = new Map<string, MintDelta>();
+  const add = (arr: any[], field: "pre" | "post") => {
+    for (const b of arr ?? []) {
+      if (b?.owner !== wallet || !b?.mint) continue;
+      const cur = out.get(b.mint) ?? { pre: 0n, post: 0n, delta: 0n };
+      cur[field] += BigInt(b?.uiTokenAmount?.amount ?? "0");
+      cur.delta = cur.post - cur.pre;
+      out.set(b.mint, cur);
+    }
+  };
+  add(meta?.preTokenBalances ?? [], "pre");
+  add(meta?.postTokenBalances ?? [], "post");
+  return out;
+}
+
+function walletSolDelta(tx: any, wallet: string): bigint {
+  const keys = accountKeys(tx);
+  const i = keys.indexOf(wallet);
+  if (i < 0) return 0n;
+  const pre: number[] = tx?.meta?.preBalances ?? [];
+  const post: number[] = tx?.meta?.postBalances ?? [];
+  return BigInt(post[i] ?? 0) - BigInt(pre[i] ?? 0);
+}
+
+function curveSolDelta(tx: any, curvePda: string): bigint {
+  const keys = accountKeys(tx);
+  const i = keys.indexOf(curvePda);
+  if (i < 0) return 0n;
+  const pre: number[] = tx?.meta?.preBalances ?? [];
+  const post: number[] = tx?.meta?.postBalances ?? [];
+  return BigInt(post[i] ?? 0) - BigInt(pre[i] ?? 0);
+}
+
+function buildTrade(
+  tx: any,
+  wallet: string,
+  mint: string,
+  md: MintDelta,
+  changingMints: number,
+  solDelta: bigint,
+): DerivedTrade {
+  const size = absBig(md.delta);
+  // price is only attributable when we have a SOL delta for a single mint.
+  const price =
+    size > 0n && solDelta !== 0n ? Number(absBig(solDelta)) / Number(size) : NaN;
+  return {
+    mint,
+    isBuy: md.delta > 0n,
+    blockTime: tx?.blockTime ?? 0,
+    price,
+    tokenDelta: md.delta,
+    solDelta,
+    preTok: md.pre,
+    multiMint: changingMints > 1,
+  };
+}
+
 /**
- * @param tx raw getTransaction JSON
- * @param wallet the trader whose token balance changes
- * @param mint the token mint
- * @param curvePda the bonding-curve account (to read the SOL delta)
+ * One derived trade for a specific mint.
+ * Price is computed from the wallet's SOL delta (preferred) or the curve's.
  */
 export function deriveTradeFromBalances(
   tx: any,
@@ -57,48 +124,44 @@ export function deriveTradeFromBalances(
   mint: string,
   curvePda: string,
 ): DerivedTrade | null {
-  const meta = tx?.meta;
-  if (!meta) return null;
+  if (!tx?.meta) return null;
+  const deltas = walletMintDeltas(tx, wallet);
+  const md = deltas.get(mint);
+  if (!md || md.delta === 0n) return null;
 
-  const sumOwned = (arr: any[]): bigint =>
-    (arr ?? [])
-      .filter((b) => b?.owner === wallet && b?.mint === mint)
-      .reduce((s, b) => s + BigInt(b?.uiTokenAmount?.amount ?? "0"), 0n);
-
-  const preTok = sumOwned(meta.preTokenBalances);
-  const postTok = sumOwned(meta.postTokenBalances);
-  const tokenDelta = postTok - preTok;
-  if (tokenDelta === 0n) return null;
-
-  const keys = accountKeys(tx);
-  const preBal: number[] = meta.preBalances ?? [];
-  const postBal: number[] = meta.postBalances ?? [];
-  const lamportDelta = (i: number): bigint =>
-    BigInt(postBal[i] ?? 0) - BigInt(preBal[i] ?? 0);
-
-  // Prefer the wallet's own lamport delta: it is the actual cash flow for the
-  // trade. The curve account is unreliable when it is created in the same tx
-  // (its delta is just rent) or when the trade is routed through a pool.
-  let solDelta = 0n;
-  const walletIdx = keys.indexOf(wallet);
-  if (walletIdx >= 0) solDelta = lamportDelta(walletIdx);
-  if (solDelta === 0n) {
-    const curveIdx = keys.indexOf(curvePda);
-    if (curveIdx >= 0) solDelta = lamportDelta(curveIdx);
-  }
+  const changing = [...deltas.values()].filter((d) => d.delta !== 0n).length;
+  let solDelta = walletSolDelta(tx, wallet);
+  if (solDelta === 0n) solDelta = curveSolDelta(tx, curvePda);
   if (solDelta === 0n) return null;
 
-  const absTok = absBig(tokenDelta);
-  const absSol = absBig(solDelta);
-  const price = Number(absSol) / Number(absTok);
-  if (!(price > 0) || !Number.isFinite(price)) return null;
+  return buildTrade(tx, wallet, mint, md, changing, solDelta);
+}
 
-  return {
-    mint,
-    isBuy: tokenDelta > 0n,
-    blockTime: tx?.blockTime ?? 0,
-    price,
-    tokenDelta,
-    solDelta,
-  };
+/**
+ * All derived trades for a tx: one per mint whose balance changed for the
+ * wallet. Multi-mint txs get `multiMint=true` and `price=NaN` because the SOL
+ * delta cannot be attributed to a single mint; the FIFO layer excludes them.
+ */
+export function deriveAllTradesFromTx(
+  tx: any,
+  wallet: string,
+  curvePdaFor: (mint: string) => string,
+): DerivedTrade[] {
+  if (!tx?.meta) return [];
+  const deltas = walletMintDeltas(tx, wallet);
+  const changing = [...deltas.entries()].filter(([, d]) => d.delta !== 0n);
+  if (changing.length === 0) return [];
+
+  const multiMint = changing.length > 1;
+  const out: DerivedTrade[] = [];
+  for (const [mint, md] of changing) {
+    if (multiMint) {
+      out.push(buildTrade(tx, wallet, mint, md, changing.length, 0n));
+      continue;
+    }
+    let solDelta = walletSolDelta(tx, wallet);
+    if (solDelta === 0n) solDelta = curveSolDelta(tx, curvePdaFor(mint));
+    out.push(buildTrade(tx, wallet, mint, md, changing.length, solDelta));
+  }
+  return out;
 }

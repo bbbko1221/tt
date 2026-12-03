@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 82 tests, 82 pass, 0 fail
+- `npm test` → 92 tests, 92 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -105,6 +105,27 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 65 | Wallet SOL fallback | `test/trade-balances.test.ts:falls back...` | PASS |
 | 66 | No token delta / wrong owner / zero SOL / missing meta => null | `test/trade-balances.test.ts...` | PASS |
 | 67 | v0 loadedAddresses balance alignment | `test/trade-balances.test.ts:v0 loadedAddresses...` | PASS |
+
+## FIFO lot matching + swap/preexisting filters (audit #21)
+- Found by manual audit: the naive buy→next-sell pairing produced a +1.49 SOL "win" that was (a) a token→token swap (sold `Mkj…`, bought `FZoyk…` in one tx) and (b) a 1.06M sell against a 6.86M buy (partial exit of a larger pre-existing position).
+- `src/fifo.ts`: `realizeFifo` keeps FIFO buy lots per mint; a partial sell consumes part of the oldest lot and prorates the copier cost. Remainder stays open.
+- Exclusions: `multiMint` trades (token→token or multi-token, SOL delta not attributable) are dropped; a mint whose first observed trade is a sell, or a buy with `preTok > 0`, is marked pre-existing and excluded entirely.
+- `deriveAllTradesFromTx` derives one trade per (tx, mint) from balance deltas, exposing `preTok` and `multiMint`; the CLI uses it as the primary trade source (event decode only as fallback).
+- First structurally sound sample on `8rtK42V6…` (latency 10s, 0.02 SOL): **139 realizations, 20W/119L, 14.4% win, −1.10 SOL net**, median −0.0116; excluding the best realization: −1.16 SOL over 138. 80 multi-mint trades excluded, 18 pre-existing mints excluded, 29 open lots. Robustly negative, not driven by an outlier.
+- Caveat: the fast latency model interpolates the entry between the executor's buy and sell, which heavily penalizes short round-trips; the event-based path is the confirmation but is RPC-bound.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 68 | Multi-mint (token→token) buy excluded | `test/fifo.test.ts:multi-mint buy is excluded` | PASS |
+| 69 | Partial sell prorated, remainder open | `test/fifo.test.ts:partial sell is prorated...` | PASS |
+| 70 | preTok > 0 marks pre-existing / excluded | `test/fifo.test.ts:first buy with preTok > 0...` | PASS |
+| 71 | First trade is a sell => pre-existing | `test/fifo.test.ts:first trade being a sell...` | PASS |
+| 72 | FIFO consumes oldest lot first | `test/fifo.test.ts:consumes the oldest lot first` | PASS |
+| 73 | latency >= duration skips the portion | `test/fifo.test.ts:latency >= duration...` | PASS |
+| 74 | Multi-mint sell excluded, lot stays open | `test/fifo.test.ts:multi-mint sell is excluded...` | PASS |
+| 75 | Unmatched sell ignored | `test/fifo.test.ts:sell with no matching lot...` | PASS |
+| 76 | Multi-mint tx => 2 trades, NaN price | `test/trade-balances.test.ts:multi-mint tx yields...` | PASS |
+| 77 | deriveAllTrades exposes preTok | `test/trade-balances.test.ts:exposes preTok...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

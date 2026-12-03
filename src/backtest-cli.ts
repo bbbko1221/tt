@@ -18,6 +18,9 @@
 
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import bs58 from "bs58";
+// Pure modules (no config/env): safe to import statically for typing.
+import { deriveAllTradesFromTx } from "./trade-balances";
+import { realizeFifo } from "./fifo";
 
 if (!process.env.PRIVATE_KEY) {
   const tmp = Keypair.generate();
@@ -30,7 +33,6 @@ const { decodeTradeEvents } = require("./signalEngine");
 const { simulateMint, simulateFastRoundTrip } = require("./backtest-latency");
 const { spotPriceLamportsPerToken } = require("./position-ledger");
 const { TradeEventCache, defaultCachePath } = require("./tx-cache");
-const { deriveTradeFromBalances } = require("./trade-balances");
 
 const PUMP_PROGRAM = new PublicKey(
   "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
@@ -157,6 +159,13 @@ interface Trade {
   isBuy: boolean;
   blockTime: number;
   price: number;
+  size?: bigint;
+  preTok?: bigint;
+  multiMint?: boolean;
+}
+
+function absBig(x: bigint): bigint {
+  return x < 0n ? -x : x;
 }
 
 interface RoundTrip {
@@ -233,71 +242,68 @@ async function discoverWallet(
     if (tx) cache.set(sig, decodeTradeEvents(tx));
   }
 
-  const trades: Trade[] = [];
-  let asUser = 0;
-  for (const s of valid) {
-    const evs = cache.get(s.signature) ?? [];
-    for (const ev of evs) {
-      if (ev.user !== wallet) continue;
-      asUser++;
-      trades.push({
-        sig: s.signature,
-        mint: ev.mint,
-        isBuy: ev.isBuy,
-        blockTime: ev.blockTime ?? 0,
-        price: spotPriceLamportsPerToken(ev),
-      });
-    }
-  }
   if (missing.length > 0) {
     console.log(
       `[backtest] cache: ${valid.length - missing.length} hits, ${missing.length} fetched`,
     );
   }
 
-  // Repair zero/uncomputable prices from on-chain balance deltas. This is what
-  // recovers routed/newer-layout trades whose event solAmount/vSol are 0.
-  const badSigs = [
-    ...new Set(
-      trades
-        .filter((t) => !(t.price > 0) || !Number.isFinite(t.price))
-        .map((t) => t.sig),
-    ),
-  ];
-  if (badSigs.length > 0) {
-    // Pump prices are ~1e-5..1e-2 lamports per raw token. Derived values far
-    // outside this band indicate a routed/creation tx where the lamport delta
-    // does not represent this mint's trade, so we reject them rather than
-    // inject 100x-outlier "wins".
-    const MIN_PRICE = 1e-6;
-    const MAX_PRICE = 1e-2;
-    const rawMap = await fetchTxsBatched(badSigs, 10);
-    let repaired = 0;
-    let implausible = 0;
-    for (const t of trades) {
-      if (t.price > 0 && Number.isFinite(t.price)) continue;
-      const tx = rawMap.get(t.sig);
-      if (!tx) continue;
-      const d = deriveTradeFromBalances(
-        tx,
-        wallet,
-        t.mint,
-        curvePda(t.mint).toBase58(),
-      );
-      if (!d) continue;
-      if (d.price < MIN_PRICE || d.price > MAX_PRICE) {
-        implausible++;
-        continue;
-      }
-      t.price = d.price;
-      t.isBuy = d.isBuy;
-      repaired++;
+  // Sigs where this wallet appears as the TradeEvent user.
+  const tradeSigs = new Set<string>();
+  for (const s of valid) {
+    for (const ev of cache.get(s.signature) ?? []) {
+      if (ev.user === wallet) tradeSigs.add(s.signature);
     }
-    console.log(
-      `[backtest] balance repair: ${repaired} price(s) recovered, ` +
-        `${implausible} rejected as implausible, ${badSigs.length} txs scanned`,
-    );
   }
+
+  // Derive trades from raw balance deltas (authoritative, one per tx/mint).
+  // Falls back to the decoded event only when balances are unavailable.
+  const rawMap = await fetchTxsBatched([...tradeSigs], 10);
+  const trades: Trade[] = [];
+  let asUser = 0;
+  for (const sig of tradeSigs) {
+    const tx = rawMap.get(sig);
+    let added = 0;
+    if (tx) {
+      const derived = deriveAllTradesFromTx(tx, wallet, (m: string) =>
+        curvePda(m).toBase58(),
+      );
+      for (const d of derived) {
+        trades.push({
+          sig,
+          mint: d.mint,
+          isBuy: d.isBuy,
+          blockTime: d.blockTime,
+          price: d.price,
+          size: absBig(d.tokenDelta),
+          preTok: d.preTok,
+          multiMint: d.multiMint,
+        });
+        added++;
+      }
+    }
+    if (added === 0) {
+      for (const ev of cache.get(sig) ?? []) {
+        if (ev.user !== wallet) continue;
+        trades.push({
+          sig,
+          mint: ev.mint,
+          isBuy: ev.isBuy,
+          blockTime: ev.blockTime ?? 0,
+          price: spotPriceLamportsPerToken(ev),
+          size: BigInt(ev.tokenAmount || "0"),
+          preTok: 0n,
+          multiMint: false,
+        });
+        added++;
+      }
+    }
+    asUser += added;
+  }
+  console.log(
+    `[backtest] balance-derived trades: ${trades.length} from ${tradeSigs.size} txs ` +
+      `(${trades.filter((t) => t.multiMint).length} multi-mint)`,
+  );
 
   return {
     trades,
@@ -493,65 +499,71 @@ async function main() {
   let used = 0;
   const allPnl: number[] = [];
 
-  // ── Fast path: use the executor's cached entry/exit prices, no interval RPC ─
+  // ── Fast path: FIFO realization from balance-derived trades, no interval RPC ─
   if (fast) {
-    // Side-aware lookup so a tx with multiple events maps to the right side.
-    const tradeBySigSide = new Map<string, Trade>();
-    for (const t of discovery.trades) {
-      tradeBySigSide.set(`${t.sig}:${t.isBuy ? "b" : "s"}`, t);
-    }
-    const allPnl: number[] = [];
-    let realized = 0n;
-    let feesTotal = 0n;
-    let used = 0;
-    let skippedMissing = 0; // buy/sell trade not found in the decoded set
-    let skippedStale = 0; // latency >= round-trip duration (not copyable)
-    let skippedInvalid = 0; // invalid/zero price
-    for (const trip of trips) {
-      const buy = tradeBySigSide.get(`${trip.buySig}:b`);
-      const sell = tradeBySigSide.get(`${trip.sellSig}:s`);
-      if (!buy || !sell) {
-        skippedMissing++;
-        continue;
-      }
-      const duration = Math.max(0, sell.blockTime - buy.blockTime);
-      if (duration <= 0 || latencySeconds >= duration) {
-        // The executor's round-trip is over before our fill could land.
-        skippedStale++;
-        continue;
-      }
-      const r = simulateFastRoundTrip({
-        trip: {
-          buyPrice: buy.price,
-          sellPrice: sell.price,
-          buyTime: buy.blockTime,
-          sellTime: sell.blockTime,
-        },
-        latencySeconds,
-        allocationLamports,
-      });
-      if (!r) {
-        skippedInvalid++;
-        continue;
-      }
-      used++;
-      allPnl.push(Number(r.pnlLamports));
-      realized += r.pnlLamports;
-      feesTotal += r.feesLamports;
+    const fifoTrades = discovery.trades.map((t) => ({
+      mint: t.mint,
+      sig: t.sig,
+      isBuy: t.isBuy,
+      blockTime: t.blockTime,
+      price: t.price,
+      size: t.size ?? 0n,
+      preTok: t.preTok ?? 0n,
+      multiMint: t.multiMint ?? false,
+    }));
+    const fifo = realizeFifo(fifoTrades, {
+      latencySeconds,
+      allocationLamports,
+    });
+    cache.save();
+
+    console.log(
+      `\n[backtest] FIFO: ${fifo.realizations.length} realizations | ` +
+        `${fifo.excludedMultiMint} multi-mint excluded | ` +
+        `${fifo.preexistingMints.length} pre-existing mints excluded | ` +
+        `${fifo.skippedStale} stale portions | ${fifo.openLots} open lots`,
+    );
+    if (fifo.preexistingMints.length > 0) {
       console.log(
-        `  ${trip.mint.slice(0, 8)} ${new Date(trip.buyTime * 1000).toISOString().slice(5, 16)}: ` +
-          `entry ${r.entryPrice.toExponential(3)} -> exit ${r.exitPrice.toExponential(3)} = ${sol(r.pnlLamports)} SOL`,
+        `  pre-existing (excluded): ${fifo.preexistingMints
+          .map((m) => m.slice(0, 8))
+          .join(", ")}`,
       );
     }
-    cache.save();
-    console.log(
-      `\n(fast model: entry interpolated between the executor's buy and sell; exit = executor sell)`,
+
+    const allPnl = fifo.realizations.map((r) => Number(r.pnlLamports));
+    const realized = fifo.realizations.reduce((s, r) => s + r.pnlLamports, 0n);
+    const feesTotal = fifo.realizations.reduce((s, r) => s + r.feesLamports, 0n);
+
+    // Extreme realizations with signatures, for manual validation.
+    const sorted = [...fifo.realizations].sort((a, b) =>
+      a.pnlLamports < b.pnlLamports ? -1 : a.pnlLamports > b.pnlLamports ? 1 : 0,
     );
-    console.log(
-      `skipped: ${skippedStale} latency>=duration (not copyable), ` +
-        `${skippedMissing} missing trade, ${skippedInvalid} invalid price`,
-    );
-    printResults(allPnl, realized, 0n, feesTotal, used);
+    if (sorted.length > 0) {
+      console.log("\n=== Extreme realizations (full signatures) ===");
+      const picks = [
+        ...sorted.slice(0, 2),
+        ...sorted.slice(Math.max(0, sorted.length - 2)),
+      ];
+      for (const x of picks) {
+        console.log(
+          `  ${sol(x.pnlLamports)} SOL  ${x.mint}  fraction=${x.fraction.toFixed(3)}`,
+        );
+        console.log(`    buy  ${x.buySig}`);
+        console.log(`    sell ${x.sellSig}`);
+      }
+      const best = sorted[sorted.length - 1];
+      const netExBest = realized - best.pnlLamports;
+      const nExBest = fifo.realizations.length - 1;
+      const winsExBest =
+        allPnl.filter((p) => p > 0).length - (best.pnlLamports > 0n ? 1 : 0);
+      console.log(
+        `\nnet excluding best realization: ${sol(netExBest)} SOL over ${nExBest} ` +
+          `(win rate ${nExBest > 0 ? ((winsExBest / nExBest) * 100).toFixed(2) : "0.00"}%)`,
+      );
+    }
+
+    printResults(allPnl, realized, 0n, feesTotal, fifo.realizations.length);
     return;
   }
 

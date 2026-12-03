@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deriveTradeFromBalances } from "../src/trade-balances";
+import {
+  deriveTradeFromBalances,
+  deriveAllTradesFromTx,
+} from "../src/trade-balances";
 
 const WALLET = "Wallet111";
 const MINT = "Mint111";
@@ -86,6 +89,43 @@ test("balances: zero SOL delta => null", () => {
 
 test("balances: missing meta => null", () => {
   assert.equal(deriveTradeFromBalances({ transaction: {} }, WALLET, MINT, CURVE), null);
+});
+
+test("balances: multi-mint tx yields two trades, both flagged multiMint, NaN price", () => {
+  // Mirrors the audited outlier: sold token A, bought token B in the same tx.
+  const tx = {
+    blockTime: 1_000,
+    transaction: { message: { accountKeys: [WALLET] } },
+    meta: {
+      preTokenBalances: [
+        { owner: WALLET, mint: "A", uiTokenAmount: { amount: "1000" } },
+        { owner: WALLET, mint: "B", uiTokenAmount: { amount: "0" } },
+      ],
+      postTokenBalances: [
+        { owner: WALLET, mint: "A", uiTokenAmount: { amount: "500" } },
+        { owner: WALLET, mint: "B", uiTokenAmount: { amount: "2000" } },
+      ],
+      preBalances: [5_000_000_000],
+      postBalances: [5_000_000_000],
+    },
+  };
+  const ds = deriveAllTradesFromTx(tx, WALLET, () => CURVE);
+  assert.equal(ds.length, 2);
+  for (const d of ds) {
+    assert.equal(d.multiMint, true);
+    assert.ok(Number.isNaN(d.price), "multi-mint price must not be attributed");
+  }
+  assert.equal(ds.find((d) => d.mint === "A")!.isBuy, false);
+  assert.equal(ds.find((d) => d.mint === "B")!.isBuy, true);
+});
+
+test("balances: deriveAllTrades exposes preTok for pre-existing detection", () => {
+  const tx = makeTx({ preTok: 500, postTok: 1_500, preCurve: 1_000_000_000, postCurve: 1_100_000_000 });
+  const ds = deriveAllTradesFromTx(tx, WALLET, () => CURVE);
+  assert.equal(ds.length, 1);
+  assert.equal(ds[0].preTok, 500n);
+  assert.equal(ds[0].multiMint, false);
+  assert.equal(ds[0].isBuy, true);
 });
 
 test("balances: resolves the curve from v0 loadedAddresses (balance alignment)", () => {
