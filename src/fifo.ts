@@ -39,6 +39,8 @@ export interface FifoRealization {
   mint: string;
   buySig: string;
   sellSig: string;
+  buyTime: number;
+  sellTime: number;
   qty: bigint; // executor quantity matched
   fraction: number; // fraction of the buy lot closed
   entryPrice: number; // copier fill (latency-adjusted)
@@ -149,6 +151,8 @@ export function realizeFifo(
               mint,
               buySig: lot.sig,
               sellSig: t.sig,
+              buyTime: lot.time,
+              sellTime: t.blockTime,
               qty: take,
               fraction,
               entryPrice,

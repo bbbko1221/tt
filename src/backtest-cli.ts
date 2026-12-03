@@ -19,8 +19,9 @@
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import bs58 from "bs58";
 // Pure modules (no config/env): safe to import statically for typing.
-import { deriveAllTradesFromTx } from "./trade-balances";
+import { deriveAllTradesFromTx, deriveTradeFromBalances } from "./trade-balances";
 import { realizeFifo } from "./fifo";
+import { fetchFillPrice, pnlFromFills } from "./event-fill";
 
 if (!process.env.PRIVATE_KEY) {
   const tmp = Keypair.generate();
@@ -432,12 +433,13 @@ function parseFlags(argv: string[]) {
   const fastIdx = argv.indexOf("--fast");
   const fast = fastIdx >= 0;
   if (fast) argv.splice(fastIdx, 1);
-  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast };
+  const confirm = take("--confirm", 0);
+  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast, confirm };
 }
 
 async function main() {
   const argv = process.argv.slice(2);
-  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast } =
+  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast, confirm } =
     parseFlags(argv);
 
   const creator = argv[0];
@@ -561,6 +563,115 @@ async function main() {
         `\nnet excluding best realization: ${sol(netExBest)} SOL over ${nExBest} ` +
           `(win rate ${nExBest > 0 ? ((winsExBest / nExBest) * 100).toFixed(2) : "0.00"}%)`,
       );
+    }
+
+    // ── Event-based confirmation on a subset (real curve price at T+latency) ─
+    if (confirm > 0 && fifo.realizations.length > 0) {
+      const sample = fifo.realizations.slice(0, confirm);
+      const getTx = (sig: string) =>
+        fetchTransactionJson(sig).catch(() => null) as Promise<any | null>;
+      const priceFromTx = (tx: any, mint: string): number | null => {
+        for (const ev of decodeTradeEvents(tx)) {
+          if (ev.mint !== mint) continue;
+          const p = spotPriceLamportsPerToken(ev);
+          if (p > 0 && Number.isFinite(p)) return p;
+          // Zero-sol event: derive the trader's price from balance deltas.
+          if (ev.user) {
+            const d = deriveTradeFromBalances(
+              tx,
+              ev.user,
+              mint,
+              curvePda(mint).toBase58(),
+            );
+            if (d && !d.multiMint && d.price > 0 && Number.isFinite(d.price)) {
+              return d.price;
+            }
+          }
+        }
+        return null;
+      };
+      let fastSum = 0n;
+      let eventSum = 0n;
+      let fastWins = 0;
+      let eventWins = 0;
+      let noFill = 0;
+      let exitFallbacks = 0;
+      const rows: Array<{ r: any; entry: any; exit: any; eventPnl: bigint }> = [];
+      for (const r of sample) {
+        const entry = await fetchFillPrice({
+          conn,
+          curvePda: curvePda(r.mint),
+          mint: r.mint,
+          anchorSig: r.buySig,
+          targetTime: r.buyTime + latencySeconds,
+          getTx,
+          priceFromTx,
+          lookahead: 80,
+          maxCandidates: 3,
+        });
+        let exit = await fetchFillPrice({
+          conn,
+          curvePda: curvePda(r.mint),
+          mint: r.mint,
+          anchorSig: r.sellSig,
+          targetTime: r.sellTime + latencySeconds,
+          getTx,
+          priceFromTx,
+          lookahead: 80,
+          maxCandidates: 3,
+        });
+        if (!entry) {
+          noFill++;
+          continue;
+        }
+        if (!exit) {
+          // No activity after the executor's sell: a copier exiting into a quiet
+          // book would get roughly the executor's price. Mark it explicitly.
+          exit = {
+            price: r.exitPrice,
+            blockTime: r.sellTime,
+            sig: r.sellSig,
+            fallback: true,
+          };
+          exitFallbacks++;
+        }
+        const p = pnlFromFills({
+          entryPrice: entry.price,
+          exitPrice: exit.price,
+          fraction: r.fraction,
+          allocationLamports,
+        });
+        if (!p) {
+          noFill++;
+          continue;
+        }
+        fastSum += r.pnlLamports;
+        eventSum += p.pnlLamports;
+        if (r.pnlLamports > 0n) fastWins++;
+        if (p.pnlLamports > 0n) eventWins++;
+        rows.push({ r, entry, exit, eventPnl: p.pnlLamports });
+      }
+      cache.save();
+      const usable = sample.length - noFill;
+      console.log(
+        `\n=== Event-based confirmation (${sample.length} sampled, ${noFill} no-fill, ` +
+          `${exitFallbacks} exit fallback) ===`,
+      );
+      console.log(
+        `fast model:  ${sol(fastSum)} SOL  (${fastWins}/${usable} wins)`,
+      );
+      console.log(
+        `event model: ${sol(eventSum)} SOL  (${eventWins}/${usable} wins)`,
+      );
+      console.log("per-realization (fast / event):");
+      for (const row of rows.slice(0, 12)) {
+        console.log(
+          `  ${row.r.mint.slice(0, 8)}: ` +
+            `entry ${row.r.entryPrice.toExponential(3)}/${row.entry.price.toExponential(3)}  ` +
+            `exit ${row.r.exitPrice.toExponential(3)}/${row.exit.price.toExponential(3)}  ` +
+            `pnl ${sol(row.r.pnlLamports)}/${sol(row.eventPnl)}`,
+        );
+      }
     }
 
     printResults(allPnl, realized, 0n, feesTotal, fifo.realizations.length);

@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 92 tests, 92 pass, 0 fail
+- `npm test` → 99 tests, 99 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -126,6 +126,25 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 75 | Unmatched sell ignored | `test/fifo.test.ts:sell with no matching lot...` | PASS |
 | 76 | Multi-mint tx => 2 trades, NaN price | `test/trade-balances.test.ts:multi-mint tx yields...` | PASS |
 | 77 | deriveAllTrades exposes preTok | `test/trade-balances.test.ts:exposes preTok...` | PASS |
+
+## Event-based confirmation (audit #22)
+- The fast model interpolates the entry between the executor's buy and sell. To confirm without it, `src/event-fill.ts` fetches the REAL curve activity at/after `tradeTime + latency`:
+  - `getSignaturesForAddress(curve, { until: anchorSig })` returns newer signatures WITH `blockTime`, so the earliest signature at/after the target is selected without fetching the whole interval.
+  - The candidate tx price is derived from the decoded event, and if the event has `solAmount=0`/`vSol=0`, from balance deltas for that tx's trader (`deriveTradeFromBalances`); multi-mint candidates are rejected.
+  - If there is no activity after the executor's sell, the exit falls back to the executor's sell price and is counted explicitly (`exit fallback`).
+- Confirmation run on `8rtK42V6…` (latency 10s, 0.02 SOL), 50 sampled → 27 appariable, 23 no-fill, 10 exit fallback:
+  - fast model: **−0.0151 SOL (5/27 wins)**
+  - event model: **−0.1413 SOL (3/27 wins)**
+- Both models are negative on the same paired trades, and the event-based model is more pessimistic, so the negative result is NOT an interpolation artefact. Full FIFO sample: 140 realizations, 20W/120L, −1.11 SOL.
+- Caveat: the confirmation subset is the first 50 FIFO realizations (not random); ~46% have no post-trade activity and are unverifiable.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 78 | pickFillSig returns earliest sig at/after target | `test/event-fill.test.ts:picks the earliest...` | PASS |
+| 79 | pickFillSig null when none / ignores err/null | `test/event-fill.test.ts:no candidate / ignores errored...` | PASS |
+| 80 | pnlFromFills full close and proration | `test/event-fill.test.ts:pnlFromFills...` | PASS |
+| 81 | pnlFromFills rejects invalid inputs | `test/event-fill.test.ts:rejects invalid...` | PASS |
+| 82 | fees reduce PnL | `test/event-fill.test.ts:fees reduce PnL...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
