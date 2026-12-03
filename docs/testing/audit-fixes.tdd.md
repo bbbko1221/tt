@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 73 tests, 73 pass, 0 fail
+- `npm test` → 82 tests, 82 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -91,6 +91,20 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 60 | Corrupt cache starts empty | `test/tx-cache.test.ts:corrupt file...` | PASS |
 | 61 | Cache path honors KOBOLT_DATA_DIR | `test/tx-cache.test.ts:default path...` | PASS |
 | 62 | Fast model latency 0/5/≥duration | `test/backtest-latency.test.ts:fast: ...` | PASS |
+
+## Balance-delta price repair (audit #20)
+- Some pump.fun events (routed Jupiter/MultiHop, newer layouts, creation txs) decode with `solAmount=0` and `virtualSolReserves=0`, so the event price is 0 and the round-trip is skipped.
+- `src/trade-balances.ts`: `deriveTradeFromBalances` computes `tokenDelta` from `pre/postTokenBalances` and `solDelta` from the wallet's (preferred) or curve's `pre/postBalances`. v0 account alignment uses `meta.loadedAddresses` (static + writable + readonly), which is required for correct balance indices.
+- The CLI repairs zero prices from raw txs and rejects derived prices outside `[1e-6, 1e-2]` lamports/raw token (routed/creation txs where the lamport delta is not this mint's trade).
+- Caveat: derived prices are a best-effort approximation. On 54 round-trips the clean event-decoded sample was 15 trades (2W/13L, -0.17 SOL); the repaired sample was 36 trades (13W/23L, +1.70 SOL net) but with a **negative median (-0.0104 SOL)** and a few large winners. The sign of net PnL depends on outliers, so the strategy verdict remains inconclusive.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 63 | Buy price from curve SOL delta | `test/trade-balances.test.ts:buy derives...` | PASS |
+| 64 | Sell price from negative curve delta | `test/trade-balances.test.ts:sell derives...` | PASS |
+| 65 | Wallet SOL fallback | `test/trade-balances.test.ts:falls back...` | PASS |
+| 66 | No token delta / wrong owner / zero SOL / missing meta => null | `test/trade-balances.test.ts...` | PASS |
+| 67 | v0 loadedAddresses balance alignment | `test/trade-balances.test.ts:v0 loadedAddresses...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

@@ -30,6 +30,7 @@ const { decodeTradeEvents } = require("./signalEngine");
 const { simulateMint, simulateFastRoundTrip } = require("./backtest-latency");
 const { spotPriceLamportsPerToken } = require("./position-ledger");
 const { TradeEventCache, defaultCachePath } = require("./tx-cache");
+const { deriveTradeFromBalances } = require("./trade-balances");
 
 const PUMP_PROGRAM = new PublicKey(
   "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
@@ -253,6 +254,51 @@ async function discoverWallet(
       `[backtest] cache: ${valid.length - missing.length} hits, ${missing.length} fetched`,
     );
   }
+
+  // Repair zero/uncomputable prices from on-chain balance deltas. This is what
+  // recovers routed/newer-layout trades whose event solAmount/vSol are 0.
+  const badSigs = [
+    ...new Set(
+      trades
+        .filter((t) => !(t.price > 0) || !Number.isFinite(t.price))
+        .map((t) => t.sig),
+    ),
+  ];
+  if (badSigs.length > 0) {
+    // Pump prices are ~1e-5..1e-2 lamports per raw token. Derived values far
+    // outside this band indicate a routed/creation tx where the lamport delta
+    // does not represent this mint's trade, so we reject them rather than
+    // inject 100x-outlier "wins".
+    const MIN_PRICE = 1e-6;
+    const MAX_PRICE = 1e-2;
+    const rawMap = await fetchTxsBatched(badSigs, 10);
+    let repaired = 0;
+    let implausible = 0;
+    for (const t of trades) {
+      if (t.price > 0 && Number.isFinite(t.price)) continue;
+      const tx = rawMap.get(t.sig);
+      if (!tx) continue;
+      const d = deriveTradeFromBalances(
+        tx,
+        wallet,
+        t.mint,
+        curvePda(t.mint).toBase58(),
+      );
+      if (!d) continue;
+      if (d.price < MIN_PRICE || d.price > MAX_PRICE) {
+        implausible++;
+        continue;
+      }
+      t.price = d.price;
+      t.isBuy = d.isBuy;
+      repaired++;
+    }
+    console.log(
+      `[backtest] balance repair: ${repaired} price(s) recovered, ` +
+        `${implausible} rejected as implausible, ${badSigs.length} txs scanned`,
+    );
+  }
+
   return {
     trades,
     roundTrips: buildRoundTrips(trades),
