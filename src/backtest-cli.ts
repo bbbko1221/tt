@@ -1,31 +1,33 @@
 /**
- * Backtest a real creator with latency simulated on the FILL price.
+ * Backtest a creator/executor by replaying its OWN round-trips with latency.
  *
  * Usage:
- *   npm run backtest:creator -- <creatorPubkey> [latencySeconds] [allocationSol] [mint...]
+ *   npm run backtest:creator -- <wallet> [latency] [allocSol] \
+ *       [--wallet-sigs N] [--max-trades N] [--sigs N] [--concurrency N] [--dry-run]
  *
- * The creator's mints are read from the watchlist (store) unless passed explicitly.
- * For each mint we fetch the last 50 bonding-curve signatures, decode the trade
- * events, and replay a copier mirroring the creator's buys/sells with the given
- * latency. PnL is net of pump fees, tip, and ATA rent.
+ * Method (cheap and exact):
+ *  1. Scan the wallet's history and decode its own pump.fun trades.
+ *  2. Pair each buy with the next sell on the same mint -> a round-trip.
+ *  3. For each round-trip, fetch only the bonding-curve events between the buy
+ *     and sell signatures, then simulate a copier that fills `latency` seconds
+ *     after each creator trade.
+ *
+ * This targets exactly the pairs the executor actually made, instead of hoping
+ * they fall inside a fixed window of the most recent activity.
  */
 
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import bs58 from "bs58";
 
-// config.ts requires a keypair at import time; this run is read-only, so give it
-// a throwaway one if the operator has not configured one.
 if (!process.env.PRIVATE_KEY) {
   const tmp = Keypair.generate();
   process.env.PRIVATE_KEY = bs58.encode(tmp.secretKey);
   process.env.FEE_PAYER_PRIVATE_KEY = process.env.PRIVATE_KEY;
 }
 
-// Loaded after the env setup above.
 const { fetchTransactionJson } = require("./rpc");
 const { decodeTradeEvents } = require("./signalEngine");
 const { simulateMint } = require("./backtest-latency");
-const { store } = require("./store");
 
 const PUMP_PROGRAM = new PublicKey(
   "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
@@ -39,14 +41,14 @@ function curvePda(mint: string): PublicKey {
   )[0];
 }
 
-async function fetchTxWithRetry(signature: string, attempts = 4): Promise<any> {
+async function fetchTxWithRetry(signature: string, attempts = 5): Promise<any> {
   for (let i = 0; i < attempts; i++) {
     try {
       return await fetchTransactionJson(signature);
     } catch (e: any) {
       const msg = String(e?.message ?? e);
       if (msg.includes("rate limited") && i < attempts - 1) {
-        await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
+        await new Promise((r) => setTimeout(r, 800 * (i + 1)));
         continue;
       }
       throw e;
@@ -55,83 +57,240 @@ async function fetchTxWithRetry(signature: string, attempts = 4): Promise<any> {
   return null;
 }
 
-interface Discovery {
-  mints: string[];
-  scanned: number;
-  signerTxs: number;
-  asUser: number;
-  asCreator: number;
+async function mapPool<T, R>(
+  items: T[],
+  limit: number,
+  fn: (x: T, i: number) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    async () => {
+      for (;;) {
+        const i = next++;
+        if (i >= items.length) return;
+        out[i] = await fn(items[i], i);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return out;
 }
 
 /**
- * Discover mints the creator actually traded by scanning their wallet history
- * for pump.fun TradeEvents where `user === creator`. Recent-first, deduped.
- * Also reports whether the wallet is ever a signer and whether it appears as a
- * TradeEvent user/creator, so a zero result is explainable.
+ * Fetch many transactions with JSON-RPC batching (one HTTP request per batch).
+ * This is dramatically faster and avoids per-request rate limits compared with
+ * one getTransaction call at a time.
  */
-async function discoverCreatorMints(
-  conn: Connection,
-  creator: string,
-  maxSigs = 200,
-  maxMints = 10,
-): Promise<Discovery> {
-  const sigs = await conn.getSignaturesForAddress(new PublicKey(creator), {
-    limit: maxSigs,
-  });
-  const mints = new Set<string>();
-  let asUser = 0;
-  let asCreator = 0;
-  let signerTxs = 0;
-  for (const s of sigs) {
-    if (s.err) continue;
-    try {
-      const tx = await fetchTxWithRetry(s.signature);
-      if (!tx) continue;
-      const keys: string[] = (tx?.transaction?.message?.accountKeys ?? []).map(
-        (k: any) => (typeof k === "string" ? k : k.pubkey),
-      );
-      const nSigners = tx?.transaction?.message?.header?.numRequiredSignatures ?? 1;
-      if (keys.slice(0, nSigners).includes(creator)) signerTxs++;
-      for (const ev of decodeTradeEvents(tx)) {
-        if (ev.user === creator) {
-          asUser++;
-          if (ev.mint) mints.add(ev.mint);
+async function fetchTxsBatched(
+  signatures: string[],
+  batchSize = 10,
+): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  const batches: string[][] = [];
+  for (let i = 0; i < signatures.length; i += batchSize) {
+    batches.push(signatures.slice(i, i + batchSize));
+  }
+  let next = 0;
+  let failed = 0;
+  const workers = Array.from({ length: Math.min(1, batches.length) }, async () => {
+    for (;;) {
+      const idx = next++;
+      if (idx >= batches.length) return;
+      const batch = batches[idx];
+      await new Promise((r) => setTimeout(r, 150)); // pace to avoid 429 spikes
+      let arr: any[] | null = null;
+      for (let attempt = 0; attempt < 7; attempt++) {
+        try {
+          const res = await fetch(RPC, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(
+              batch.map((sig, i) => ({
+                jsonrpc: "2.0",
+                id: i,
+                method: "getTransaction",
+                params: [
+                  sig,
+                  {
+                    encoding: "json",
+                    maxSupportedTransactionVersion: 1,
+                    commitment: "confirmed",
+                  },
+                ],
+              })),
+            ),
+          });
+          const j: any = await res.json();
+          if (Array.isArray(j)) {
+            arr = j;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+        } catch {
+          await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
         }
-        if (ev.creator === creator) asCreator++;
       }
-    } catch (e: any) {
-      const msg = String(e?.message ?? e);
-      if (!msg.includes("rate limited")) {
-        console.warn(`[backtest] discover skip ${s.signature.slice(0, 10)}: ${msg}`);
+      if (arr) {
+        for (const item of arr) {
+          if (item && item.result) out.set(batch[item.id], item.result);
+        }
+      } else {
+        failed += batch.length;
       }
     }
-    if (mints.size >= maxMints) break;
-    await new Promise((r) => setTimeout(r, 120));
+  });
+  await Promise.all(workers);
+  if (failed > 0) {
+    console.warn(`[backtest] warning: ${failed} tx fetch(es) failed after retries`);
   }
-  return { mints: [...mints], scanned: sigs.length, signerTxs, asUser, asCreator };
+  return out;
 }
 
-async function fetchMintEvents(
+interface Trade {
+  sig: string;
+  mint: string;
+  isBuy: boolean;
+  blockTime: number;
+}
+
+interface RoundTrip {
+  mint: string;
+  buySig: string;
+  sellSig: string;
+  buyTime: number;
+  sellTime: number;
+}
+
+/** Pair each buy with the next sell on the same mint (chronological). */
+export function buildRoundTrips(trades: Trade[]): RoundTrip[] {
+  const byMint: Record<string, Trade[]> = {};
+  for (const t of trades) {
+    if (!t.mint) continue;
+    (byMint[t.mint] ??= []).push(t);
+  }
+  const trips: RoundTrip[] = [];
+  for (const [mint, list] of Object.entries(byMint)) {
+    list.sort((a, b) => a.blockTime - b.blockTime);
+    let open: Trade | null = null;
+    for (const t of list) {
+      if (t.isBuy) {
+        if (!open) open = t;
+      } else if (open) {
+        trips.push({
+          mint,
+          buySig: open.sig,
+          sellSig: t.sig,
+          buyTime: open.blockTime,
+          sellTime: t.blockTime,
+        });
+        open = null;
+      }
+    }
+  }
+  return trips;
+}
+
+interface Discovery {
+  trades: Trade[];
+  roundTrips: RoundTrip[];
+  eventsBySig: Map<string, any[]>;
+  scanned: number;
+  asUser: number;
+}
+
+async function discoverWallet(
   conn: Connection,
-  mint: string,
-  maxSigs = 50,
+  wallet: string,
+  walletSigs: number,
+  concurrency: number,
+): Promise<Discovery> {
+  const pkey = new PublicKey(wallet);
+  const collected: any[] = [];
+  let before: string | undefined;
+  while (collected.length < walletSigs) {
+    const page = await conn.getSignaturesForAddress(pkey, {
+      limit: Math.min(1000, walletSigs - collected.length),
+      ...(before ? { before } : {}),
+    });
+    if (!page.length) break;
+    collected.push(...page);
+    before = page[page.length - 1].signature;
+    if (page.length < 1000) break;
+  }
+  const valid = collected.filter((s) => !s.err);
+  const txMap = await fetchTxsBatched(valid.map((s) => s.signature), 10);
+
+  const trades: Trade[] = [];
+  const eventsBySig = new Map<string, any[]>();
+  let asUser = 0;
+  for (const s of valid) {
+    const tx = txMap.get(s.signature);
+    if (!tx) continue;
+    const sig = s.signature;
+    const evs = decodeTradeEvents(tx);
+    eventsBySig.set(sig, evs);
+    for (const ev of evs) {
+      if (ev.user !== wallet) continue;
+      asUser++;
+      trades.push({
+        sig,
+        mint: ev.mint,
+        isBuy: ev.isBuy,
+        blockTime: ev.blockTime ?? 0,
+      });
+    }
+  }
+  return {
+    trades,
+    roundTrips: buildRoundTrips(trades),
+    eventsBySig,
+    scanned: collected.length,
+    asUser,
+  };
+}
+
+/**
+ * Fetch curve events strictly between a buy and its sell (inclusive), reusing
+ * already-decoded transactions when possible.
+ */
+async function fetchIntervalEvents(
+  conn: Connection,
+  trip: RoundTrip,
+  cache: Map<string, any[]>,
+  maxSigs: number,
+  concurrency: number,
 ): Promise<any[]> {
-  const pda = curvePda(mint);
-  const sigs = await conn.getSignaturesForAddress(pda, { limit: maxSigs });
+  const pda = curvePda(trip.mint);
+  const sigs: string[] = [trip.sellSig];
+  let before = trip.sellSig;
+  while (sigs.length < maxSigs) {
+    const page = await conn.getSignaturesForAddress(pda, {
+      limit: Math.min(1000, maxSigs - sigs.length),
+      before,
+    });
+    if (!page.length) break;
+    for (const s of page) sigs.push(s.signature);
+    if (page.some((s) => s.signature === trip.buySig)) break;
+    before = page[page.length - 1].signature;
+    if (page.length < 1000) break;
+  }
+
+  const missing = sigs.filter((s) => !cache.has(s));
+  if (missing.length > 0) {
+    const txMap = await fetchTxsBatched(missing, 10);
+    for (const sig of missing) {
+      const tx = txMap.get(sig);
+      if (tx) cache.set(sig, decodeTradeEvents(tx));
+    }
+  }
+
   const events: any[] = [];
   for (const s of sigs) {
-    if (s.err) continue;
-    try {
-      const tx = await fetchTxWithRetry(s.signature);
-      if (!tx) continue;
-      for (const ev of decodeTradeEvents(tx)) {
-        if (ev.mint === mint) events.push(ev);
-      }
-    } catch (e: any) {
-      console.warn(`[backtest] skip ${s.signature.slice(0, 10)}: ${e?.message ?? e}`);
+    for (const ev of cache.get(s) ?? []) {
+      if (ev.mint === trip.mint) events.push(ev);
     }
-    // Be gentle with public RPC.
-    await new Promise((r) => setTimeout(r, 200));
   }
   return events;
 }
@@ -140,99 +299,147 @@ function sol(l: bigint): string {
   return (Number(l) / 1e9).toFixed(4);
 }
 
+function parseFlags(argv: string[]) {
+  const take = (name: string, def: number) => {
+    const i = argv.indexOf(name);
+    if (i >= 0 && argv[i + 1]) {
+      const v = Number(argv[i + 1]);
+      argv.splice(i, 2);
+      return Number.isFinite(v) ? v : def;
+    }
+    return def;
+  };
+  const walletSigs = take("--wallet-sigs", 1000);
+  const maxTrades = take("--max-trades", 100);
+  const maxSigs = take("--sigs", 400);
+  const concurrency = take("--concurrency", 4);
+  const dryRunIdx = argv.indexOf("--dry-run");
+  const dryRun = dryRunIdx >= 0;
+  if (dryRun) argv.splice(dryRunIdx, 1);
+  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun };
+}
+
 async function main() {
-  const creator = process.argv[2];
+  const argv = process.argv.slice(2);
+  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun } = parseFlags(argv);
+
+  const creator = argv[0];
   if (!creator) {
     console.error(
-      "Usage: npm run backtest:creator -- <creatorPubkey> [latencySeconds] [allocationSol] [mint...]",
+      "Usage: npm run backtest:creator -- <wallet> [latency] [allocSol] [--wallet-sigs N] [--max-trades N] [--sigs N] [--concurrency N] [--dry-run]",
     );
     process.exit(1);
   }
-  const latencySeconds = Number(process.argv[3] ?? 10);
-  const allocationSol = Number(process.argv[4] ?? 0.02);
-  const explicitMints = process.argv.slice(5);
+  const latencySeconds = Number(argv[1] ?? 10);
+  const allocationSol = Number(argv[2] ?? 0.02);
+  const allocationLamports = BigInt(Math.floor(allocationSol * 1_000_000_000));
 
   const conn = new Connection(RPC, "confirmed");
+  console.log(
+    `[backtest] wallet=${creator} latency=${latencySeconds}s alloc=${allocationSol} SOL ` +
+      `wallet-sigs=${walletSigs} max-trades=${maxTrades}`,
+  );
 
-  const creators: any[] = store.loadCreators();
-  const tracked = creators.find((c) => c.pubkey === creator);
-  let mints: string[] =
-    explicitMints.length > 0 ? explicitMints : tracked?.mints ?? [];
-  if (mints.length === 0) {
-    console.log(`[backtest] no watchlist mints; discovering from ${creator} …`);
-    const d = await discoverCreatorMints(conn, creator, 200, 10);
-    mints = d.mints;
-    if (mints.length === 0) {
-      console.error(
-        `[backtest] No pump.fun mints found for ${creator}.\n` +
-          `  scanned ${d.scanned} recent txs: signer on ${d.signerTxs}, ` +
-          `TradeEvent user=${d.asUser}, creator=${d.asCreator}.\n` +
-          `  The engine copies TradeEvent.user, so this wallet will not produce signals.\n` +
-          `  Pick a wallet that actively trades pump.fun (it must sign trades and appear as the event 'user').`,
-      );
-      process.exit(1);
-    }
+  const discovery = await discoverWallet(conn, creator, walletSigs, concurrency);
+  if (discovery.asUser === 0) {
+    console.error(
+      `[backtest] ${creator} has no pump.fun TradeEvent.user in ${discovery.scanned} txs.\n` +
+        `  Run: npm run discover:executors -- ${creator}`,
+    );
+    process.exit(1);
+  }
+  const trips = discovery.roundTrips.slice(0, maxTrades);
+  console.log(
+    `[backtest] ${discovery.asUser} own trades -> ${discovery.roundTrips.length} round-trips ` +
+      `(using ${trips.length}, distinct mints=${new Set(trips.map((t) => t.mint)).size})`,
+  );
+
+  if (dryRun) {
+    console.log("\n=== Dry run ===");
+    console.log(`discovery getTransaction: ${discovery.scanned}`);
+    console.log(`round-trips available: ${discovery.roundTrips.length}`);
+    console.log(
+      `estimated interval getTransaction: <= ${trips.length * maxSigs} (usually far less)`,
+    );
+    return;
   }
 
-  const allocationLamports = BigInt(
-    Math.floor(allocationSol * 1_000_000_000),
-  );
-
-  console.log(
-    `[backtest] creator=${creator} latency=${latencySeconds}s alloc=${allocationSol} SOL mints=${mints.length}`,
-  );
-
-  let totalTrades = 0;
-  let totalWins = 0;
-  let totalLosses = 0;
   let realized = 0n;
   let unrealized = 0n;
   let fees = 0n;
+  let used = 0;
+  const allPnl: number[] = [];
 
-  for (const mint of mints) {
-    const events = await fetchMintEvents(conn, mint);
-    if (events.length === 0) {
-      console.log(`  ${mint.slice(0, 8)}: no events`);
-      continue;
-    }
+  for (const trip of trips) {
+    const events = await fetchIntervalEvents(
+      conn,
+      trip,
+      discovery.eventsBySig,
+      maxSigs,
+      concurrency,
+    );
     const r = simulateMint({
       events,
       creator,
       latencySeconds,
       allocationLamports,
     });
-    totalTrades += r.tradeCount;
-    totalWins += r.wins;
-    totalLosses += r.losses;
+    if (r.tradeCount === 0) continue;
+    used++;
+    for (const d of r.details) allPnl.push(Number(d.pnlLamports));
     realized += r.totalRealizedLamports;
     unrealized += r.totalUnrealizedLamports;
     fees += r.totalFeesLamports;
     console.log(
-      `  ${mint.slice(0, 8)}: ${r.tradeCount} trades, ${r.wins}W/${r.losses}L, ` +
-        `realized ${sol(r.totalRealizedLamports)} SOL, ` +
-        `unrealized ${sol(r.totalUnrealizedLamports)} SOL, fees ${sol(r.totalFeesLamports)} SOL`,
+      `  ${trip.mint.slice(0, 8)} ${new Date(trip.buyTime * 1000).toISOString().slice(5, 16)}: ` +
+        `${r.tradeCount} trade(s) ${r.wins}W/${r.losses}L ${sol(r.totalRealizedLamports)} SOL`,
     );
-    for (const d of r.details) {
-      console.log(
-        `     entry ${d.entryPrice.toExponential(3)} @${d.entryTime} -> ` +
-          `exit ${d.exitPrice.toExponential(3)} @${d.exitTime} = ${sol(d.pnlLamports)} SOL`,
-      );
-    }
   }
 
-  const winRate = totalTrades > 0 ? (totalWins / totalTrades) * 100 : 0;
+  const wins = allPnl.filter((p) => p > 0).length;
+  const losses = allPnl.filter((p) => p < 0).length;
+  const n = allPnl.length;
+  const winRate = n > 0 ? (wins / n) * 100 : 0;
+  allPnl.sort((a, b) => a - b);
+  const median = n ? allPnl[Math.floor(n / 2)] : 0;
+  const avg = n ? allPnl.reduce((a, b) => a + b, 0) / n : 0;
+
   console.log("\n=== Summary ===");
-  console.log(`trades:       ${totalTrades} (${totalWins}W / ${totalLosses}L)`);
+  console.log(`round-trips simulated: ${used}`);
+  console.log(`trades:       ${n} (${wins}W / ${losses}L)`);
   console.log(`win rate:     ${winRate.toFixed(2)}%`);
   console.log(`realized:     ${sol(realized)} SOL`);
   console.log(`unrealized:   ${sol(unrealized)} SOL`);
   console.log(`fees:         ${sol(fees)} SOL`);
-  console.log(
-    `net PnL:      ${sol(realized + unrealized)} SOL (after fees)`,
-  );
+  console.log(`net PnL:      ${sol(realized + unrealized)} SOL (after fees)`);
+  console.log("\n=== Trade distribution (lamports) ===");
+  console.log(`avg:          ${Math.round(avg)}`);
+  console.log(`median:       ${median}`);
+  console.log(`best:         ${n ? allPnl[n - 1] : 0}`);
+  console.log(`worst:        ${n ? allPnl[0] : 0}`);
+  if (n > 1) {
+    console.log(
+      `p25 / p75:    ${allPnl[Math.floor(n * 0.25)]} / ${allPnl[Math.floor(n * 0.75)]}`,
+    );
+  }
+  console.log("\n=== Histogram ===");
+  const buckets = [
+    { label: "<= -0.01 SOL", min: -Infinity, max: -10_000_000 },
+    { label: "-0.01..-0.002", min: -10_000_000, max: -2_000_000 },
+    { label: "-0.002..0", min: -2_000_000, max: 0 },
+    { label: "0..+0.002", min: 0, max: 2_000_000 },
+    { label: "+0.002..+0.01", min: 2_000_000, max: 10_000_000 },
+    { label: ">= +0.01 SOL", min: 10_000_000, max: Infinity },
+  ];
+  for (const b of buckets) {
+    const c = allPnl.filter((p) => p >= b.min && p < b.max).length;
+    console.log(`  ${b.label.padEnd(16)} ${c}`);
+  }
 }
 
-main().catch((e) => {
-  console.error("[backtest] fatal:", e?.message ?? e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error("[backtest] fatal:", e?.message ?? e);
+    process.exit(1);
+  });
+}

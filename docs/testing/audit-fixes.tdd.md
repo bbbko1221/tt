@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 57 tests, 57 pass, 0 fail
+- `npm test` → 62 tests, 62 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -58,6 +58,20 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 48 | Executors ranked by trade-user frequency | `test/executor-discovery.test.ts:ranks trade users...` | PASS |
 | 49 | bestExecutor returns the top user | `test/executor-discovery.test.ts:bestExecutor...` | PASS |
 | 50 | No users => no executor; empty input safe | `test/executor-discovery.test.ts:no users / empty input` | PASS |
+
+## Round-trip backtest (audit #18)
+- The window-based backtest missed buy→sell pairs that fell outside the last page of activity.
+- `src/backtest-cli.ts` now scans the wallet's own history, pairs each buy with the next sell per mint (`buildRoundTrips`), and fetches only the curve events between those two signatures.
+- JSON-RPC batching (`fetchTxsBatched`, batch size 10) replaces per-request `getTransaction` to cut HTTP requests and 429s.
+- RPC reality: the provided Helius key rate-limits aggressively; batches >~20 and high concurrency return HTTP 429, and dropped batches shrink the sample. A full 20–40-trade run needs a higher-tier/dedicated RPC or a local event cache (Phase 1: SQL).
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 51 | Round-trip pairs buy→next sell per mint | `test/roundtrip.test.ts:pairs each buy...` | PASS |
+| 52 | Sells without a prior buy are ignored | `test/roundtrip.test.ts:ignores sells without...` | PASS |
+| 53 | Open buys remain unpaired | `test/roundtrip.test.ts:leaves an open buy...` | PASS |
+| 54 | Mints separated and ordered chronologically | `test/roundtrip.test.ts:separates mints...` | PASS |
+| 55 | Empty mints ignored | `test/roundtrip.test.ts:ignores empty mints` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
