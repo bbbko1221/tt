@@ -169,6 +169,69 @@ export function simulateMint(opts: BacktestOptions): BacktestResult {
   };
 }
 
+export interface FastRoundTrip {
+  buyPrice: number; // lamports per raw token at the executor's buy
+  sellPrice: number; // lamports per raw token at the executor's sell
+  buyTime: number;
+  sellTime: number;
+}
+
+export interface FastTradeResult {
+  entryPrice: number;
+  exitPrice: number;
+  pnlLamports: bigint;
+  feesLamports: bigint;
+}
+
+/**
+ * Cache-only latency model. Uses the executor's already-known buy/sell prices
+ * and models the copier's delayed fill by linearly interpolating the price
+ * between entry and exit:
+ *
+ *   entryFill = buyPrice + (sellPrice - buyPrice) * (latency / duration)
+ *   exitFill  = sellPrice
+ *
+ * If latency >= duration, the copier would enter after the executor exited, so
+ * the entry is priced at sellPrice. This captures the core latency cost (a late
+ * entry gives up part of the move) without any per-interval RPC calls. It
+ * assumes linear price movement and no market impact.
+ */
+export function simulateFastRoundTrip(params: {
+  trip: FastRoundTrip;
+  latencySeconds: number;
+  allocationLamports: bigint;
+  feeBps?: number;
+  tipLamports?: bigint;
+  rentLamports?: bigint;
+}): FastTradeResult | null {
+  const { trip, latencySeconds, allocationLamports } = params;
+  if (!(trip.buyPrice > 0) || !(trip.sellPrice > 0)) return null;
+
+  const duration = Math.max(0, trip.sellTime - trip.buyTime);
+  const frac = duration > 0 ? Math.min(1, latencySeconds / duration) : 1;
+  const entryPrice = trip.buyPrice + (trip.sellPrice - trip.buyPrice) * frac;
+  const exitPrice = trip.sellPrice;
+  if (!(entryPrice > 0) || !Number.isFinite(entryPrice)) return null;
+
+  const feeBps = Number(params.feeBps ?? 100);
+  const tip = Number(params.tipLamports ?? 100_000n);
+  const rent = Number(params.rentLamports ?? 2_100_000n);
+  const allocation = Number(allocationLamports);
+
+  const tokensHeld = allocation / entryPrice;
+  const gross = tokensHeld * exitPrice;
+  const exitFee = (gross * feeBps) / 10_000;
+  const entryFees = (allocation * feeBps) / 10_000 + tip + rent;
+  const pnl = gross - exitFee - allocation - entryFees;
+
+  return {
+    entryPrice,
+    exitPrice,
+    pnlLamports: BigInt(Math.round(pnl)),
+    feesLamports: BigInt(Math.round(exitFee + entryFees)),
+  };
+}
+
 /** Aggregate over several mints (each with its own event list). */
 export function simulateMints(
   perMint: Array<Omit<BacktestOptions, "events"> & { events: DecodedTradeEvent[] }>,

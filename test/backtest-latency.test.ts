@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { simulateMint } from "../src/backtest-latency";
+import { simulateMint, simulateFastRoundTrip } from "../src/backtest-latency";
 import type { DecodedTradeEvent } from "../src/signalEngine";
 
 const MINT = "7Qc8aXhbXgRkoyVJb1scVhGFVJiGGtZBU69kEevMpump";
@@ -156,6 +156,61 @@ test("backtest: ignores other users' buys/sells for position transitions", () =>
     allocationLamports: 1000n,
   });
   assert.equal(r.tradeCount, 0);
+});
+
+// ── Fast (cache-only) latency model ────────────────────────────────────────
+const fastBase = {
+  trip: { buyPrice: 2, sellPrice: 4, buyTime: 1_000, sellTime: 1_010 },
+  allocationLamports: 20_000_000n,
+  feeBps: 0,
+  tipLamports: 0n,
+  rentLamports: 0n,
+};
+
+test("fast: latency 0 enters at the buy price", () => {
+  const r = simulateFastRoundTrip({ ...fastBase, latencySeconds: 0 })!;
+  assert.equal(r.entryPrice, 2);
+  assert.equal(r.exitPrice, 4);
+  // tokens = 10,000,000; gross = 40,000,000; cost = 20,000,000 => +20,000,000
+  assert.equal(r.pnlLamports, 20_000_000n);
+});
+
+test("fast: latency 5s on a 10s round-trip interpolates the entry to 3", () => {
+  const r = simulateFastRoundTrip({ ...fastBase, latencySeconds: 5 })!;
+  assert.equal(r.entryPrice, 3);
+  // tokens = 6,666,666.67; gross = 26,666,666.67; pnl = 6,666,666.67
+  assert.equal(r.pnlLamports, 6_666_667n);
+});
+
+test("fast: latency >= duration enters at the exit price (no edge left)", () => {
+  for (const latency of [10, 20]) {
+    const r = simulateFastRoundTrip({ ...fastBase, latencySeconds: latency })!;
+    assert.equal(r.entryPrice, 4, `latency=${latency}`);
+    // tokens = 5,000,000; gross = 20,000,000; pnl = 0
+    assert.equal(r.pnlLamports, 0n, `latency=${latency}`);
+  }
+});
+
+test("fast: a losing round-trip becomes less bad with latency (enters lower)", () => {
+  // buy 4 -> sell 2 (executor lost); entering later at 2.8 loses less.
+  const losing = {
+    ...fastBase,
+    trip: { buyPrice: 4, sellPrice: 2, buyTime: 1_000, sellTime: 1_010 },
+  };
+  const fast0 = simulateFastRoundTrip({ ...losing, latencySeconds: 0 })!;
+  const fast5 = simulateFastRoundTrip({ ...losing, latencySeconds: 5 })!;
+  assert.ok(fast5.pnlLamports > fast0.pnlLamports);
+});
+
+test("fast: invalid prices return null", () => {
+  assert.equal(
+    simulateFastRoundTrip({
+      ...fastBase,
+      trip: { buyPrice: 0, sellPrice: 4, buyTime: 1, sellTime: 2 },
+      latencySeconds: 0,
+    }),
+    null,
+  );
 });
 
 test("backtest: feeBps 0 yields higher PnL than feeBps 100", () => {

@@ -234,3 +234,52 @@ test("ledger: a winning sell at ~1e-5 lamports/token reports the true profit", (
   )!;
   assert.equal(closed.realizedLamports, 7_300_000n);
 });
+
+// ── Generic guard: any entry price below 1 must still yield a non-zero cost ─
+test("ledger: cost basis is never zero for any sub-1 entry price (generic guard)", () => {
+  // If recordSell ever rounds the per-token price to an integer, small prices
+  // (< 1) would collapse the cost basis to 0 and every sell would look like a
+  // pure profit. This loops over magnitudes on both sides of 1 to catch that.
+  const prices = [1e-9, 1e-7, 4e-5, 1e-4, 1e-3, 0.01, 0.5, 0.999];
+  for (const price of prices) {
+    const ledger = new PositionLedger({ exitFeeBps: 0 });
+    // Choose tokens so the curve cost is ~20,000,000 lamports at any price.
+    const tokensHeld = BigInt(Math.max(1, Math.floor(20_000_000 / price)));
+    const expectedCost = Math.round(Number(tokensHeld) * price);
+    assert.ok(expectedCost > 0, `test setup: expectedCost must be > 0 for ${price}`);
+
+    ledger.recordEntry(
+      COP,
+      CRE,
+      new PublicKey(MINT),
+      price,
+      1_000,
+      0n,
+      0n,
+      tokensHeld,
+      { entryFeesLamports: 0n },
+    );
+    // Receive cost + 12,345 so the true PnL is exactly +12,345 if cost is right.
+    const received = BigInt(expectedCost + 12_345);
+    const closed = ledger.recordSell(
+      COP,
+      CRE,
+      new PublicKey(MINT),
+      received,
+      tokensHeld,
+    )!;
+
+    // pnl = received - cost  =>  cost = received - pnl.
+    const impliedCost = received - closed.realizedLamports;
+    assert.ok(
+      impliedCost > 0n,
+      `price=${price}: recordSell produced a ZERO cost basis (pnl=${closed.realizedLamports})`,
+    );
+    assert.equal(
+      Number(impliedCost),
+      expectedCost,
+      `price=${price}: implied cost ${impliedCost} != expected ${expectedCost}`,
+    );
+    assert.equal(closed.realizedLamports, 12_345n, `price=${price}: pnl`);
+  }
+});

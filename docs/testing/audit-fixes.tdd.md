@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 62 tests, 62 pass, 0 fail
+- `npm test` → 73 tests, 73 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -72,6 +72,25 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 53 | Open buys remain unpaired | `test/roundtrip.test.ts:leaves an open buy...` | PASS |
 | 54 | Mints separated and ordered chronologically | `test/roundtrip.test.ts:separates mints...` | PASS |
 | 55 | Empty mints ignored | `test/roundtrip.test.ts:ignores empty mints` | PASS |
+
+## Cost-basis generic guard (audit #19)
+- The specific ~4e-5 regression test could pass while other sub-1 prices still zero out the cost basis. Added a generic guard that loops over prices on both sides of 1 (`1e-9 … 0.999`) and asserts the cost implied by `recordSell` is non-zero and equals `round(tokensHeld * price)`. With the old `BigInt(Math.round(entryPrice))` it fails for every sub-1 price.
+
+## Local event cache + fast latency model (audit #19)
+- `src/tx-cache.ts`: `TradeEventCache`, a persistent JSON cache keyed by signature (empty arrays are valid). Atomic save (tmp + rename); corrupt/missing file starts empty. Honors `KOBOLT_DATA_DIR`.
+- `backtest-cli` uses the cache for discovery and interval fetches, saving after discovery and periodically. Repeat runs fetch only new signatures.
+- `--fast` uses `simulateFastRoundTrip` (cache-only): entry interpolated between the executor's buy and sell over the latency fraction, exit at the executor's sell. No per-interval RPC; documented as a linear-price approximation with no market impact.
+- Reality: the provided Helius key still rate-limits (batch >~20 => 429), and a first full interval pass is slow. The cache makes subsequent runs cheap.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 56 | Cost basis is never zero for any sub-1 entry price | `test/position-ledger.test.ts:cost basis is never zero...` | PASS |
+| 57 | Cache set/get/has incl. empty event arrays | `test/tx-cache.test.ts:set/get/has...` | PASS |
+| 58 | Cache save+reload round-trips | `test/tx-cache.test.ts:save + reload...` | PASS |
+| 59 | Missing cache file starts empty | `test/tx-cache.test.ts:missing file...` | PASS |
+| 60 | Corrupt cache starts empty | `test/tx-cache.test.ts:corrupt file...` | PASS |
+| 61 | Cache path honors KOBOLT_DATA_DIR | `test/tx-cache.test.ts:default path...` | PASS |
+| 62 | Fast model latency 0/5/≥duration | `test/backtest-latency.test.ts:fast: ...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

@@ -27,7 +27,9 @@ if (!process.env.PRIVATE_KEY) {
 
 const { fetchTransactionJson } = require("./rpc");
 const { decodeTradeEvents } = require("./signalEngine");
-const { simulateMint } = require("./backtest-latency");
+const { simulateMint, simulateFastRoundTrip } = require("./backtest-latency");
+const { spotPriceLamportsPerToken } = require("./position-ledger");
+const { TradeEventCache, defaultCachePath } = require("./tx-cache");
 
 const PUMP_PROGRAM = new PublicKey(
   "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
@@ -153,6 +155,7 @@ interface Trade {
   mint: string;
   isBuy: boolean;
   blockTime: number;
+  price: number;
 }
 
 interface RoundTrip {
@@ -195,7 +198,6 @@ export function buildRoundTrips(trades: Trade[]): RoundTrip[] {
 interface Discovery {
   trades: Trade[];
   roundTrips: RoundTrip[];
-  eventsBySig: Map<string, any[]>;
   scanned: number;
   asUser: number;
 }
@@ -205,6 +207,7 @@ async function discoverWallet(
   wallet: string,
   walletSigs: number,
   concurrency: number,
+  cache: any,
 ): Promise<Discovery> {
   const pkey = new PublicKey(wallet);
   const collected: any[] = [];
@@ -220,32 +223,39 @@ async function discoverWallet(
     if (page.length < 1000) break;
   }
   const valid = collected.filter((s) => !s.err);
-  const txMap = await fetchTxsBatched(valid.map((s) => s.signature), 10);
+  const missing = valid
+    .map((s) => s.signature)
+    .filter((sig) => !cache.has(sig));
+  const txMap = await fetchTxsBatched(missing, 10);
+  for (const sig of missing) {
+    const tx = txMap.get(sig);
+    if (tx) cache.set(sig, decodeTradeEvents(tx));
+  }
 
   const trades: Trade[] = [];
-  const eventsBySig = new Map<string, any[]>();
   let asUser = 0;
   for (const s of valid) {
-    const tx = txMap.get(s.signature);
-    if (!tx) continue;
-    const sig = s.signature;
-    const evs = decodeTradeEvents(tx);
-    eventsBySig.set(sig, evs);
+    const evs = cache.get(s.signature) ?? [];
     for (const ev of evs) {
       if (ev.user !== wallet) continue;
       asUser++;
       trades.push({
-        sig,
+        sig: s.signature,
         mint: ev.mint,
         isBuy: ev.isBuy,
         blockTime: ev.blockTime ?? 0,
+        price: spotPriceLamportsPerToken(ev),
       });
     }
+  }
+  if (missing.length > 0) {
+    console.log(
+      `[backtest] cache: ${valid.length - missing.length} hits, ${missing.length} fetched`,
+    );
   }
   return {
     trades,
     roundTrips: buildRoundTrips(trades),
-    eventsBySig,
     scanned: collected.length,
     asUser,
   };
@@ -258,7 +268,7 @@ async function discoverWallet(
 async function fetchIntervalEvents(
   conn: Connection,
   trip: RoundTrip,
-  cache: Map<string, any[]>,
+  cache: any,
   maxSigs: number,
   concurrency: number,
 ): Promise<any[]> {
@@ -299,103 +309,13 @@ function sol(l: bigint): string {
   return (Number(l) / 1e9).toFixed(4);
 }
 
-function parseFlags(argv: string[]) {
-  const take = (name: string, def: number) => {
-    const i = argv.indexOf(name);
-    if (i >= 0 && argv[i + 1]) {
-      const v = Number(argv[i + 1]);
-      argv.splice(i, 2);
-      return Number.isFinite(v) ? v : def;
-    }
-    return def;
-  };
-  const walletSigs = take("--wallet-sigs", 1000);
-  const maxTrades = take("--max-trades", 100);
-  const maxSigs = take("--sigs", 400);
-  const concurrency = take("--concurrency", 4);
-  const dryRunIdx = argv.indexOf("--dry-run");
-  const dryRun = dryRunIdx >= 0;
-  if (dryRun) argv.splice(dryRunIdx, 1);
-  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun };
-}
-
-async function main() {
-  const argv = process.argv.slice(2);
-  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun } = parseFlags(argv);
-
-  const creator = argv[0];
-  if (!creator) {
-    console.error(
-      "Usage: npm run backtest:creator -- <wallet> [latency] [allocSol] [--wallet-sigs N] [--max-trades N] [--sigs N] [--concurrency N] [--dry-run]",
-    );
-    process.exit(1);
-  }
-  const latencySeconds = Number(argv[1] ?? 10);
-  const allocationSol = Number(argv[2] ?? 0.02);
-  const allocationLamports = BigInt(Math.floor(allocationSol * 1_000_000_000));
-
-  const conn = new Connection(RPC, "confirmed");
-  console.log(
-    `[backtest] wallet=${creator} latency=${latencySeconds}s alloc=${allocationSol} SOL ` +
-      `wallet-sigs=${walletSigs} max-trades=${maxTrades}`,
-  );
-
-  const discovery = await discoverWallet(conn, creator, walletSigs, concurrency);
-  if (discovery.asUser === 0) {
-    console.error(
-      `[backtest] ${creator} has no pump.fun TradeEvent.user in ${discovery.scanned} txs.\n` +
-        `  Run: npm run discover:executors -- ${creator}`,
-    );
-    process.exit(1);
-  }
-  const trips = discovery.roundTrips.slice(0, maxTrades);
-  console.log(
-    `[backtest] ${discovery.asUser} own trades -> ${discovery.roundTrips.length} round-trips ` +
-      `(using ${trips.length}, distinct mints=${new Set(trips.map((t) => t.mint)).size})`,
-  );
-
-  if (dryRun) {
-    console.log("\n=== Dry run ===");
-    console.log(`discovery getTransaction: ${discovery.scanned}`);
-    console.log(`round-trips available: ${discovery.roundTrips.length}`);
-    console.log(
-      `estimated interval getTransaction: <= ${trips.length * maxSigs} (usually far less)`,
-    );
-    return;
-  }
-
-  let realized = 0n;
-  let unrealized = 0n;
-  let fees = 0n;
-  let used = 0;
-  const allPnl: number[] = [];
-
-  for (const trip of trips) {
-    const events = await fetchIntervalEvents(
-      conn,
-      trip,
-      discovery.eventsBySig,
-      maxSigs,
-      concurrency,
-    );
-    const r = simulateMint({
-      events,
-      creator,
-      latencySeconds,
-      allocationLamports,
-    });
-    if (r.tradeCount === 0) continue;
-    used++;
-    for (const d of r.details) allPnl.push(Number(d.pnlLamports));
-    realized += r.totalRealizedLamports;
-    unrealized += r.totalUnrealizedLamports;
-    fees += r.totalFeesLamports;
-    console.log(
-      `  ${trip.mint.slice(0, 8)} ${new Date(trip.buyTime * 1000).toISOString().slice(5, 16)}: ` +
-        `${r.tradeCount} trade(s) ${r.wins}W/${r.losses}L ${sol(r.totalRealizedLamports)} SOL`,
-    );
-  }
-
+function printResults(
+  allPnl: number[],
+  realized: bigint,
+  unrealized: bigint,
+  fees: bigint,
+  used: number,
+) {
   const wins = allPnl.filter((p) => p > 0).length;
   const losses = allPnl.filter((p) => p < 0).length;
   const n = allPnl.length;
@@ -435,6 +355,179 @@ async function main() {
     const c = allPnl.filter((p) => p >= b.min && p < b.max).length;
     console.log(`  ${b.label.padEnd(16)} ${c}`);
   }
+}
+
+function parseFlags(argv: string[]) {
+  const take = (name: string, def: number) => {
+    const i = argv.indexOf(name);
+    if (i >= 0 && argv[i + 1]) {
+      const v = Number(argv[i + 1]);
+      argv.splice(i, 2);
+      return Number.isFinite(v) ? v : def;
+    }
+    return def;
+  };
+  const walletSigs = take("--wallet-sigs", 1000);
+  const maxTrades = take("--max-trades", 100);
+  const maxSigs = take("--sigs", 400);
+  const concurrency = take("--concurrency", 4);
+  const dryRunIdx = argv.indexOf("--dry-run");
+  const dryRun = dryRunIdx >= 0;
+  if (dryRun) argv.splice(dryRunIdx, 1);
+  const noCacheIdx = argv.indexOf("--no-cache");
+  const noCache = noCacheIdx >= 0;
+  if (noCache) argv.splice(noCacheIdx, 1);
+  const fastIdx = argv.indexOf("--fast");
+  const fast = fastIdx >= 0;
+  if (fast) argv.splice(fastIdx, 1);
+  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast };
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast } =
+    parseFlags(argv);
+
+  const creator = argv[0];
+  if (!creator) {
+    console.error(
+      "Usage: npm run backtest:creator -- <wallet> [latency] [allocSol] [--wallet-sigs N] [--max-trades N] [--sigs N] [--concurrency N] [--dry-run] [--no-cache]",
+    );
+    process.exit(1);
+  }
+  const cache = new TradeEventCache(noCache ? undefined : defaultCachePath());
+  if (!noCache) {
+    console.log(`[backtest] cache: ${defaultCachePath()} (${cache.size} entries)`);
+  }
+  const latencySeconds = Number(argv[1] ?? 10);
+  const allocationSol = Number(argv[2] ?? 0.02);
+  const allocationLamports = BigInt(Math.floor(allocationSol * 1_000_000_000));
+
+  const conn = new Connection(RPC, "confirmed");
+  console.log(
+    `[backtest] wallet=${creator} latency=${latencySeconds}s alloc=${allocationSol} SOL ` +
+      `wallet-sigs=${walletSigs} max-trades=${maxTrades}`,
+  );
+
+  const discovery = await discoverWallet(
+    conn,
+    creator,
+    walletSigs,
+    concurrency,
+    cache,
+  );
+  cache.save();
+  if (discovery.asUser === 0) {
+    console.error(
+      `[backtest] ${creator} has no pump.fun TradeEvent.user in ${discovery.scanned} txs.\n` +
+        `  Run: npm run discover:executors -- ${creator}`,
+    );
+    process.exit(1);
+  }
+  const trips = discovery.roundTrips.slice(0, maxTrades);
+  console.log(
+    `[backtest] ${discovery.asUser} own trades -> ${discovery.roundTrips.length} round-trips ` +
+      `(using ${trips.length}, distinct mints=${new Set(trips.map((t) => t.mint)).size})`,
+  );
+
+  if (dryRun) {
+    console.log("\n=== Dry run ===");
+    console.log(`discovery getTransaction: ${discovery.scanned}`);
+    console.log(`round-trips available: ${discovery.roundTrips.length}`);
+    console.log(
+      `estimated interval getTransaction: <= ${trips.length * maxSigs} (usually far less)`,
+    );
+    cache.save();
+    return;
+  }
+
+  let realized = 0n;
+  let unrealized = 0n;
+  let fees = 0n;
+  let used = 0;
+  const allPnl: number[] = [];
+
+  // ── Fast path: use the executor's cached entry/exit prices, no interval RPC ─
+  if (fast) {
+    // Side-aware lookup so a tx with multiple events maps to the right side.
+    const tradeBySigSide = new Map<string, Trade>();
+    for (const t of discovery.trades) {
+      tradeBySigSide.set(`${t.sig}:${t.isBuy ? "b" : "s"}`, t);
+    }
+    const allPnl: number[] = [];
+    let realized = 0n;
+    let feesTotal = 0n;
+    let used = 0;
+    let skipped = 0;
+    for (const trip of trips) {
+      const buy = tradeBySigSide.get(`${trip.buySig}:b`);
+      const sell = tradeBySigSide.get(`${trip.sellSig}:s`);
+      if (!buy || !sell) {
+        skipped++;
+        continue;
+      }
+      const r = simulateFastRoundTrip({
+        trip: {
+          buyPrice: buy.price,
+          sellPrice: sell.price,
+          buyTime: buy.blockTime,
+          sellTime: sell.blockTime,
+        },
+        latencySeconds,
+        allocationLamports,
+      });
+      if (!r) {
+        skipped++;
+        continue;
+      }
+      used++;
+      allPnl.push(Number(r.pnlLamports));
+      realized += r.pnlLamports;
+      feesTotal += r.feesLamports;
+      console.log(
+        `  ${trip.mint.slice(0, 8)} ${new Date(trip.buyTime * 1000).toISOString().slice(5, 16)}: ` +
+          `entry ${r.entryPrice.toExponential(3)} -> exit ${r.exitPrice.toExponential(3)} = ${sol(r.pnlLamports)} SOL`,
+      );
+    }
+    cache.save();
+    console.log(
+      `\n(fast model: entry interpolated between the executor's buy and sell; exit = executor sell; ` +
+        `skipped ${skipped} trips with missing/invalid prices)`,
+    );
+    printResults(allPnl, realized, 0n, feesTotal, used);
+    return;
+  }
+
+  let processed = 0;
+  for (const trip of trips) {
+    const events = await fetchIntervalEvents(
+      conn,
+      trip,
+      cache,
+      maxSigs,
+      concurrency,
+    );
+    const r = simulateMint({
+      events,
+      creator,
+      latencySeconds,
+      allocationLamports,
+    });
+    processed++;
+    if (processed % 10 === 0) cache.save();
+    if (r.tradeCount === 0) continue;
+    used++;
+    for (const d of r.details) allPnl.push(Number(d.pnlLamports));
+    realized += r.totalRealizedLamports;
+    unrealized += r.totalUnrealizedLamports;
+    fees += r.totalFeesLamports;
+    console.log(
+      `  ${trip.mint.slice(0, 8)} ${new Date(trip.buyTime * 1000).toISOString().slice(5, 16)}: ` +
+        `${r.tradeCount} trade(s) ${r.wins}W/${r.losses}L ${sol(r.totalRealizedLamports)} SOL`,
+    );
+  }
+  cache.save();
+  printResults(allPnl, realized, unrealized, fees, used);
 }
 
 if (require.main === module) {
