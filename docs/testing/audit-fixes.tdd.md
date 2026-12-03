@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 53 tests, 53 pass, 0 fail
+- `npm test` → 57 tests, 57 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -46,6 +46,18 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 |---|---|---|---|
 | 46 | Losing sell at ~1e-5 price is a loss, not a fake profit | `test/position-ledger.test.ts:losing sell at ~1e-5...` | PASS |
 | 47 | Winning sell at ~1e-5 price reports the true profit | `test/position-ledger.test.ts:winning sell at ~1e-5...` | PASS |
+
+## Executor discovery (audit #17)
+- A followed profile is often not the wallet that signs trades; burners/bots execute them.
+- `src/executor-discovery.ts`: `summarizeExecutors`, `bestExecutor` (pure).
+- `npm run discover:executors -- <wallet | profile URL>` ranks the wallets that actually appear as `TradeEvent.user` behind a profile.
+- Verified: profile `9BMz…` (UUID `33b4317c…`) trades via executor `8rtK42V6A8tPdNPTP8XkNCfp391dSHoDpuuiYbAxt3us` (19–31 events). Profile `5YRgr…` has no dominant user (27 users, max 3) — a referrer/aggregator, not a single trader.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 48 | Executors ranked by trade-user frequency | `test/executor-discovery.test.ts:ranks trade users...` | PASS |
+| 49 | bestExecutor returns the top user | `test/executor-discovery.test.ts:bestExecutor...` | PASS |
+| 50 | No users => no executor; empty input safe | `test/executor-discovery.test.ts:no users / empty input` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

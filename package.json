@@ -10,7 +10,8 @@
 		"typecheck": "tsc --noEmit",
 		"test": "node --require ts-node/register --test test/*.test.ts",
 		"backtest:creator": "ts-node src/backtest-cli.ts",
-		"profile:wallet": "ts-node src/profile-cli.ts"
+		"profile:wallet": "ts-node src/profile-cli.ts",
+		"discover:executors": "ts-node src/executors-cli.ts"
 	},
 	"author": "kobolt",
 	"license": "ISC",
