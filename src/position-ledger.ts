@@ -162,10 +162,15 @@ export class PositionLedger {
     if (!pos) return undefined;
 
     // Cost basis for the sold portion: curve cost + prorated entry fees.
+    // IMPORTANT: do NOT round entryPrice to an integer — real prices are ~1e-5
+    // lamports per raw token, so Math.round(entryPrice) would be 0 and the cost
+    // basis would collapse, making every trade look like pure profit.
     const soldFraction =
       pos.tokensHeld > 0n ? Number(tokenGivenUpRaw) / Number(pos.tokensHeld) : 1;
     const proratedFee = BigInt(Math.round(Number(pos.entryFeesLamports) * soldFraction));
-    const lamportsCost = tokenGivenUpRaw * BigInt(Math.round(pos.entryPrice)) + proratedFee;
+    // Full-position curve cost stays in a safe Number range (~allocation lamports).
+    const fullCurveCost = Math.round(Number(pos.tokensHeld) * pos.entryPrice);
+    const lamportsCost = BigInt(Math.round(fullCurveCost * soldFraction)) + proratedFee;
 
     const pnL = solReceivedLamports - lamportsCost;
     pos.realizedLamports += pnL;

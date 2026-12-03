@@ -195,3 +195,42 @@ test("ledger: realized PnL subtracts prorated entry fees", () => {
   const closed = ledger.recordSell(COP, CRE, new PublicKey(MINT), 3000n, 1000n)!;
   assert.equal(closed.realizedLamports, 700n);
 });
+
+// ── Regression: realistic tiny prices must not zero the cost basis ─────────
+test("ledger: a losing sell at ~1e-5 lamports/token is a loss, not a fake profit", () => {
+  const ledger = new PositionLedger({ exitFeeBps: 0 });
+  // 0.02 SOL allocation at 4e-5 lamports/raw token => 5e11 raw tokens.
+  const entryPrice = 4e-5;
+  const tokensHeld = 500_000_000_000n;
+  const allocation = 20_000_000n; // 0.02 SOL
+  ledger.recordEntry(COP, CRE, new PublicKey(MINT), entryPrice, 1_000, 0n, 0n, tokensHeld, {
+    entryFeesLamports: 2_700_000n,
+  });
+  // Exit nets 15,000,000 (price fell). Cost = 20,000,000 + 2,700,000 = 22,700,000.
+  const closed = ledger.recordSell(
+    COP,
+    CRE,
+    new PublicKey(MINT),
+    15_000_000n,
+    tokensHeld,
+  )!;
+  assert.equal(closed.realizedLamports, -7_700_000n);
+});
+
+test("ledger: a winning sell at ~1e-5 lamports/token reports the true profit", () => {
+  const ledger = new PositionLedger({ exitFeeBps: 0 });
+  const entryPrice = 4e-5;
+  const tokensHeld = 500_000_000_000n;
+  ledger.recordEntry(COP, CRE, new PublicKey(MINT), entryPrice, 1_000, 0n, 0n, tokensHeld, {
+    entryFeesLamports: 2_700_000n,
+  });
+  // Exit nets 30,000,000. Cost = 22,700,000 => +7,300,000.
+  const closed = ledger.recordSell(
+    COP,
+    CRE,
+    new PublicKey(MINT),
+    30_000_000n,
+    tokensHeld,
+  )!;
+  assert.equal(closed.realizedLamports, 7_300_000n);
+});

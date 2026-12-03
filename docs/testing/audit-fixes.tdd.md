@@ -34,7 +34,18 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 51 tests, 51 pass, 0 fail
+- `npm test` → 53 tests, 53 pass, 0 fail
+
+## Critical fix: realized PnL cost basis (audit #16)
+- Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
+- Fix: keep the full-position curve cost in Number lands (`Math.round(tokensHeld * entryPrice)`) and prorate it, instead of rounding the per-token price.
+- Found by the latency backtest: a trade with a *lower* exit price was reported as +0.0154 SOL. After the fix it correctly reports -0.0046 SOL.
+- Regression tests use realistic ~4e-5 prices and assert both a loss and a win.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 46 | Losing sell at ~1e-5 price is a loss, not a fake profit | `test/position-ledger.test.ts:losing sell at ~1e-5...` | PASS |
+| 47 | Winning sell at ~1e-5 price reports the true profit | `test/position-ledger.test.ts:winning sell at ~1e-5...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
