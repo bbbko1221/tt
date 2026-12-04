@@ -176,6 +176,17 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 89 | limit clamp + defaults | `test/leaderboard.test.ts:fetch clamps limit...` | PASS |
 | 90 | non-ok throws | `test/leaderboard.test.ts:fetch throws on non-ok` | PASS |
 
+## First leaderboard → vet → backtest cycle (audit #25)
+- Fetched the weekly PnL board (100 entries), `--pump-only` kept 78. Saved to `data/leaderboards/pnl-weekly-realized-pump.json`.
+- Vetted the top 3 pump-only wallets with `profile:wallet` (100 sigs): **all three are copyable** (as `TradeEvent.user`).
+  - `GNK5…` (Jeff___86): 9 trades as user, 6 mints.
+  - `8GHk…` (duckingnator): 1 trade as user (too sparse).
+  - `AV7Pj…` (AV7_): 30 trades as user, 43 signed, 13 mints — strongest.
+- Backtested `AV7Pj…` (300 wallet sigs, FIFO + filters):
+  - latency 10s: **3 realizations, 0W/3L, −0.0028 SOL**; 35 stale portions (round-trips shorter than the latency).
+  - latency 3s: **23 realizations, 13W/10L (56.5%), net +0.0003 SOL after 0.0188 SOL fees**, 15 stale portions.
+- Reading: AV7_'s edge is fast and small; at 3s the gross edge is entirely consumed by fees, at 10s most round-trips are too short to copy. This is exactly the filtering outcome the leaderboard is for: copyable ≠ profitable. Next candidates should be filtered on realized PnL, buy spend, and round-trip duration vs latency.
+
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
 |---|---|---|---|
