@@ -30,6 +30,11 @@ export interface FillPrice {
   fallback?: boolean;
 }
 
+/** Cache key for a signature page of a curve, keyed by its `before` cursor. */
+export function pageCacheKey(curve: string, before?: string): string {
+  return `${curve}:${before ?? "latest"}`;
+}
+
 /** Pure: earliest signature with blockTime >= targetTime (null if none). */
 export function pickFillSig(sigs: SigInfo[], targetTime: number): string | null {
   let bestSig: string | null = null;
@@ -121,6 +126,7 @@ export async function fetchFillPrice(params: {
   priceFromTx: (tx: any, mint: string) => number | null;
   lookahead?: number;
   maxCandidates?: number;
+  pageCache?: Map<string, any[]>;
 }): Promise<FillPrice | null> {
   const {
     conn,
@@ -131,6 +137,7 @@ export async function fetchFillPrice(params: {
     priceFromTx,
     lookahead = 8000,
     maxCandidates = 3,
+    pageCache,
   } = params;
 
   // Page backwards from the latest signature until we cross the target, so we
@@ -141,10 +148,15 @@ export async function fetchFillPrice(params: {
   let reachedEnd = false;
   const maxPages = Math.max(1, Math.ceil(lookahead / 1000));
   for (let i = 0; i < maxPages; i++) {
-    const page = await conn.getSignaturesForAddress(curvePda, {
-      limit: 1000,
-      ...(before ? { before } : {}),
-    });
+    const key = pageCacheKey(curvePda.toBase58(), before);
+    let page = pageCache?.get(key);
+    if (!page) {
+      page = await conn.getSignaturesForAddress(curvePda, {
+        limit: 1000,
+        ...(before ? { before } : {}),
+      });
+      pageCache?.set(key, page);
+    }
     if (page.length === 0) {
       reachedEnd = true;
       break;

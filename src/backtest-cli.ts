@@ -22,6 +22,12 @@ import bs58 from "bs58";
 import { deriveAllTradesFromTx, deriveTradeFromBalances } from "./trade-balances";
 import { realizeFifo } from "./fifo";
 import { fetchFillPrice, pnlFromFills } from "./event-fill";
+import {
+  splitTradesByMedian,
+  splitTradesByDays,
+  summarizeWindow,
+  consistencyVerdict,
+} from "./temporal";
 
 if (!process.env.PRIVATE_KEY) {
   const tmp = Keypair.generate();
@@ -434,13 +440,41 @@ function parseFlags(argv: string[]) {
   const fast = fastIdx >= 0;
   if (fast) argv.splice(fastIdx, 1);
   const confirm = take("--confirm", 0);
-  return { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast, confirm };
+  const splitIdx = argv.indexOf("--split");
+  const splitFlag = splitIdx >= 0;
+  if (splitFlag) argv.splice(splitIdx, 1);
+  const splitDays = take("--split-days", 0);
+  const minWindowTrades = take("--min-window-trades", 5);
+  return {
+    walletSigs,
+    maxTrades,
+    maxSigs,
+    concurrency,
+    dryRun,
+    noCache,
+    fast,
+    confirm,
+    split: splitFlag || splitDays > 0,
+    splitDays,
+    minWindowTrades,
+  };
 }
 
 async function main() {
   const argv = process.argv.slice(2);
-  const { walletSigs, maxTrades, maxSigs, concurrency, dryRun, noCache, fast, confirm } =
-    parseFlags(argv);
+  const {
+    walletSigs,
+    maxTrades,
+    maxSigs,
+    concurrency,
+    dryRun,
+    noCache,
+    fast,
+    confirm,
+    split: splitEnabled,
+    splitDays,
+    minWindowTrades,
+  } = parseFlags(argv);
 
   const creator = argv[0];
   if (!creator) {
@@ -533,6 +567,45 @@ async function main() {
       );
     }
 
+    // ── Out-of-sample temporal split (leaderboard-selection-bias guard) ──────
+    if (splitEnabled) {
+      const split =
+        splitDays > 0
+          ? splitTradesByDays(
+              fifoTrades,
+              Math.floor(Date.now() / 1000),
+              splitDays,
+            )
+          : splitTradesByMedian(fifoTrades);
+      const olderFifo = realizeFifo(split.older, {
+        latencySeconds,
+        allocationLamports,
+      });
+      const newerFifo = realizeFifo(split.newer, {
+        latencySeconds,
+        allocationLamports,
+      });
+      const o = summarizeWindow(olderFifo.realizations);
+      const n = summarizeWindow(newerFifo.realizations);
+      const day = (t: number) =>
+        new Date(t * 1000).toISOString().slice(0, 10);
+      console.log(
+        `\n=== Temporal split (${split.mode}, boundary ${day(split.boundary)}) ===`,
+      );
+      console.log(
+        `  older: ${o.trades} trades, ${o.wins}W/${o.losses}L, ` +
+          `win ${o.winRate.toFixed(1)}%, net ${sol(o.netLamports)} SOL`,
+      );
+      console.log(
+        `  newer: ${n.trades} trades, ${n.wins}W/${n.losses}L, ` +
+          `win ${n.winRate.toFixed(1)}%, net ${sol(n.netLamports)} SOL`,
+      );
+      const verdict = consistencyVerdict(o, n, minWindowTrades);
+      console.log(
+        `  verdict: ${verdict.consistent ? "CONSISTENT" : "NOT CONFIRMED"} — ${verdict.reason}`,
+      );
+    }
+
     const allPnl = fifo.realizations.map((r) => Number(r.pnlLamports));
     const realized = fifo.realizations.reduce((s, r) => s + r.pnlLamports, 0n);
     const feesTotal = fifo.realizations.reduce((s, r) => s + r.feesLamports, 0n);
@@ -568,6 +641,7 @@ async function main() {
     // ── Event-based confirmation on a subset (real curve price at T+latency) ─
     if (confirm > 0 && fifo.realizations.length > 0) {
       const sample = fifo.realizations.slice(0, confirm);
+      const sigPageCache = new Map<string, any[]>();
       const getTx = (sig: string) =>
         fetchTransactionJson(sig).catch(() => null) as Promise<any | null>;
       const priceFromTx = (tx: any, mint: string): number | null => {
@@ -607,6 +681,7 @@ async function main() {
           priceFromTx,
           lookahead: 8000,
           maxCandidates: 3,
+          pageCache: sigPageCache,
         });
         let exit = await fetchFillPrice({
           conn,
@@ -617,6 +692,7 @@ async function main() {
           priceFromTx,
           lookahead: 8000,
           maxCandidates: 3,
+          pageCache: sigPageCache,
         });
         if (!entry) {
           noFill++;

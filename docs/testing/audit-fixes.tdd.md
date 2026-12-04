@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 107 tests, 107 pass, 0 fail
+- `npm test` → 116 tests, 116 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -186,6 +186,21 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
   - latency 10s: **3 realizations, 0W/3L, −0.0028 SOL**; 35 stale portions (round-trips shorter than the latency).
   - latency 3s: **23 realizations, 13W/10L (56.5%), net +0.0003 SOL after 0.0188 SOL fees**, 15 stale portions.
 - Reading: AV7_'s edge is fast and small; at 3s the gross edge is entirely consumed by fees, at 10s most round-trips are too short to copy. This is exactly the filtering outcome the leaderboard is for: copyable ≠ profitable. Next candidates should be filtered on realized PnL, buy spend, and round-trip duration vs latency.
+
+## Temporal split + signature page cache (audit #26)
+- Selection-bias guard: the PnL leaderboard ranks on a recent period, so backtesting the same wallet on recent history is in-sample. `src/temporal.ts` splits the trades into two non-overlapping windows (`splitTradesByMedian` or `splitTradesByDays`) and `consistencyVerdict` keeps a candidate only if BOTH windows have >= min trades and positive net PnL.
+- `backtest-cli --split` (median halves) / `--split-days N` (two adjacent N-day windows) / `--min-window-trades N` (default 5).
+- Signature page cache: `fetchFillPrice(..., pageCache)` memoizes `getSignaturesForAddress` pages per curve+cursor, cutting the up-to-8 calls per fill and reducing run-to-run variance.
+- AV7_ at 3s with `--split`: **older 17 trades 58.8% net −0.0007 SOL; newer 6 trades 50% net +0.0031 SOL → NOT CONFIRMED** (not positive in both windows). The earlier 56.5% was window-dependent, exactly the bias this guard targets.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 91 | Median split partitions without overlap | `test/temporal.test.ts:median split partitions...` | PASS |
+| 92 | Empty input safe | `test/temporal.test.ts:median split of empty...` | PASS |
+| 93 | Two adjacent non-overlapping day windows | `test/temporal.test.ts:days split uses two adjacent...` | PASS |
+| 94 | Window stats (wins/losses/net/winRate) | `test/temporal.test.ts:summarizeWindow...` | PASS |
+| 95 | Verdict rejects too few / negative / accepts both positive | `test/temporal.test.ts:verdict ...` | PASS |
+| 96 | Page cache key + duplicate-call avoidance | `test/event-fill.test.ts:pageCacheKey / page cache...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

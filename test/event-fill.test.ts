@@ -4,6 +4,8 @@ import {
   pickFillSig,
   selectCandidatesFromPages,
   pnlFromFills,
+  fetchFillPrice,
+  pageCacheKey,
 } from "../src/event-fill";
 
 test("event-fill: picks the earliest signature at/after target", () => {
@@ -121,6 +123,38 @@ test("event-fill: pnlFromFills rejects invalid prices/fraction", () => {
   assert.equal(pnlFromFills({ ...base, entryPrice: 0 }), null);
   assert.equal(pnlFromFills({ ...base, exitPrice: 0 }), null);
   assert.equal(pnlFromFills({ ...base, fraction: 0 }), null);
+});
+
+test("event-fill: pageCacheKey distinguishes curves and cursors", () => {
+  assert.equal(pageCacheKey("C1"), "C1:latest");
+  assert.equal(pageCacheKey("C1", "S"), "C1:S");
+  assert.notEqual(pageCacheKey("C1"), pageCacheKey("C2"));
+});
+
+test("event-fill: page cache avoids duplicate getSignatures calls", async () => {
+  let calls = 0;
+  const page = [{ signature: "s1", blockTime: 120 }];
+  const fakeConn = {
+    getSignaturesForAddress: async () => {
+      calls++;
+      return page;
+    },
+  } as any;
+  const pageCache = new Map<string, any[]>();
+  const params = {
+    conn: fakeConn,
+    curvePda: { toBase58: () => "curve1" } as any,
+    mint: "M",
+    targetTime: 100,
+    getTx: async () => ({}),
+    priceFromTx: () => 2,
+    pageCache,
+  };
+  const a = await fetchFillPrice(params);
+  const b = await fetchFillPrice(params);
+  assert.equal(a?.price, 2);
+  assert.equal(b?.price, 2);
+  assert.equal(calls, 1); // second call served from the page cache
 });
 
 test("event-fill: fees reduce PnL relative to the fee-free case", () => {
