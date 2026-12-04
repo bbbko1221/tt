@@ -29,7 +29,8 @@ async function main() {
   const input = process.argv[2];
   if (!input) {
     console.error("Usage: npm run discover:executors -- <wallet | profile URL> [limit]");
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   const limit = Number(process.argv[3] ?? 300);
 
@@ -41,7 +42,8 @@ async function main() {
     const resolved = await resolveProfileUuid(wallet);
     if (!resolved) {
       console.error("[executors] could not resolve UUID");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     wallet = resolved;
   }
@@ -96,5 +98,5 @@ async function main() {
 
 main().catch((e) => {
   console.error("[executors] fatal:", e?.message ?? e);
-  process.exit(1);
+  process.exitCode = 1;
 });

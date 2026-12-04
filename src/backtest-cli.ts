@@ -481,7 +481,8 @@ async function main() {
     console.error(
       "Usage: npm run backtest:creator -- <wallet> [latency] [allocSol] [--wallet-sigs N] [--max-trades N] [--sigs N] [--concurrency N] [--dry-run] [--no-cache]",
     );
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   const cache = new TradeEventCache(noCache ? undefined : defaultCachePath());
   if (!noCache) {
@@ -510,7 +511,8 @@ async function main() {
       `[backtest] ${creator} has no pump.fun TradeEvent.user in ${discovery.scanned} txs.\n` +
         `  Run: npm run discover:executors -- ${creator}`,
     );
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   const trips = discovery.roundTrips.slice(0, maxTrades);
   console.log(
@@ -782,6 +784,6 @@ async function main() {
 if (require.main === module) {
   main().catch((e) => {
     console.error("[backtest] fatal:", e?.message ?? e);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

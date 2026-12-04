@@ -214,6 +214,18 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 98 | Boundary-crossing buy does not drop later round-trips | `test/temporal.test.ts:boundary-crossing buy...` | PASS |
 | 99 | First full-history trade is a sell => pre-existing | `test/temporal.test.ts:first full-history trade is a sell...` | PASS |
 
+## Leaderboard batch 4-20 + process.exit fix (audit #28)
+- Windows `process.exit()` while fetch/DNS handles were closing triggered `Assertion failed: !(handle->flags & UV_HANDLE_CLOSING)`, crashing 4 wallets in the batch. Replaced with `process.exitCode = N; return;` in `backtest-cli`, `profile-cli`, `executors-cli`. The 4 wallets then exited cleanly.
+- Batch: 4th-20th pump-only leaderboard wallets (17), latency 3s, `--wallet-sigs 200 --fast --split`.
+  - **0 CONSISTENT.**
+  - 4 wallets are **not copyable** at all: no pump.fun `TradeEvent.user` in 200 signatures (`4vw54…`, `7r7ehz…`, `3VUNt…`, `ApGfd…`).
+  - 13 had a verdict, all `NOT CONFIRMED` (not positive in both temporal windows). Examples:
+    - `BHTp…`: older +0.0024 SOL, newer −0.0277 SOL.
+    - `3Vwm…`: older −0.0691 SOL, newer +0.0520 SOL.
+    - `9QAEG…`: older −0.0016 SOL, newer −0.0827 SOL.
+    - `649ot…`: 2/2 trades only (too few).
+- Reading: the weekly PnL leaderboard is a candidate source, not a profitability signal. After out-of-sample splitting, none of ranks 4-20 survived at 3s. A deeper `--wallet-sigs`, a different latency, or ranks beyond 20 remain to be tested.
+
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
 |---|---|---|---|

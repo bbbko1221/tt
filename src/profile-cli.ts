@@ -32,7 +32,8 @@ async function main() {
   const input = process.argv[2];
   if (!input) {
     console.error("Usage: npm run profile:wallet -- <wallet | pump.fun profile URL>");
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
   const limit = Number(process.argv[3] ?? 150);
 
@@ -43,7 +44,8 @@ async function main() {
     const resolved = await resolveProfileUuid(wallet);
     if (!resolved) {
       console.error("[profile] could not resolve UUID to a Solana address");
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     wallet = resolved;
   }
@@ -88,10 +90,10 @@ async function main() {
     console.log("instructions:");
     for (const [name, n] of topInstr) console.log(`  ${n}  ${name}`);
   }
-  process.exit(v.verdict === "copyable" ? 0 : 2);
+  process.exitCode = v.verdict === "copyable" ? 0 : 2;
 }
 
 main().catch((e) => {
   console.error("[profile] fatal:", e?.message ?? e);
-  process.exit(1);
+  process.exitCode = 1;
 });
