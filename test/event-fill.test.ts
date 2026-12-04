@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pickFillSig, pnlFromFills } from "../src/event-fill";
+import {
+  pickFillSig,
+  selectCandidatesFromPages,
+  pnlFromFills,
+} from "../src/event-fill";
 
 test("event-fill: picks the earliest signature at/after target", () => {
   const sigs = [
@@ -24,6 +28,58 @@ test("event-fill: ignores errored/null signatures", () => {
     { signature: "ok", blockTime: 110 },
   ];
   assert.equal(pickFillSig(sigs, 100), "ok");
+});
+
+test("event-fill: pagination keeps the earliest at/after target, not the newest", () => {
+  // Page 1 = newest; page 2 crosses the target. The old bug returned page 1
+  // (far-future prices); the fix must return the earliest >= target (100).
+  const pages = [
+    [
+      { signature: "t120", blockTime: 120 },
+      { signature: "t110", blockTime: 110 },
+    ],
+    [
+      { signature: "t105", blockTime: 105 },
+      { signature: "t100", blockTime: 100 },
+      { signature: "t095", blockTime: 95 },
+    ],
+  ];
+  const picked = selectCandidatesFromPages(pages, 100, 3).map((s) => s.blockTime);
+  assert.deepEqual(picked, [100, 105, 110]);
+});
+
+test("event-fill: pagination respects maxCandidates", () => {
+  const pages = [
+    [
+      { signature: "t140", blockTime: 140 },
+      { signature: "t130", blockTime: 130 },
+    ],
+    [
+      { signature: "t120", blockTime: 120 },
+      { signature: "t090", blockTime: 90 },
+    ],
+  ];
+  const picked = selectCandidatesFromPages(pages, 100, 1).map((s) => s.blockTime);
+  assert.deepEqual(picked, [120]);
+});
+
+test("event-fill: pagination ignores errored/null and stops at the crossing page", () => {
+  const pages = [
+    [
+      { signature: "err", blockTime: 130, err: {} },
+      { signature: "null", blockTime: null },
+      { signature: "ok", blockTime: 120 },
+    ],
+    [
+      { signature: "cross", blockTime: 90 },
+      { signature: "after", blockTime: 200 },
+    ],
+    // Would be the earliest if we kept paginating; must be ignored after cross.
+    [{ signature: "earlier", blockTime: 101 }],
+  ];
+  const picked = selectCandidatesFromPages(pages, 100, 3).map((s) => s.signature);
+  assert.deepEqual(picked, ["ok", "after"]);
+  assert.ok(!picked.includes("earlier"));
 });
 
 test("event-fill: pnlFromFills full close at doubled price", () => {

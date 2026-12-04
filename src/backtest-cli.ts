@@ -602,22 +602,20 @@ async function main() {
           conn,
           curvePda: curvePda(r.mint),
           mint: r.mint,
-          anchorSig: r.buySig,
           targetTime: r.buyTime + latencySeconds,
           getTx,
           priceFromTx,
-          lookahead: 80,
+          lookahead: 8000,
           maxCandidates: 3,
         });
         let exit = await fetchFillPrice({
           conn,
           curvePda: curvePda(r.mint),
           mint: r.mint,
-          anchorSig: r.sellSig,
           targetTime: r.sellTime + latencySeconds,
           getTx,
           priceFromTx,
-          lookahead: 80,
+          lookahead: 8000,
           maxCandidates: 3,
         });
         if (!entry) {

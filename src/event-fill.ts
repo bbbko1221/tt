@@ -18,7 +18,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 
 export interface SigInfo {
   signature: string;
-  blockTime: number | null;
+  blockTime?: number | null;
   err?: any;
 }
 
@@ -44,6 +44,38 @@ export function pickFillSig(sigs: SigInfo[], targetTime: number): string | null 
     }
   }
   return bestSig;
+}
+
+/**
+ * Pure: from pages of signatures (newest page first), return up to
+ * `maxCandidates` signatures with the SMALLEST blockTime >= targetTime.
+ *
+ * `getSignaturesForAddress` paginates from the latest backwards and caps at
+ * `limit`, so a single call returns the NEWEST signatures, not the ones just
+ * after the anchor. We therefore page back until a page crosses below the
+ * target, then keep the earliest at/after it.
+ */
+export function selectCandidatesFromPages(
+  pages: SigInfo[][],
+  targetTime: number,
+  maxCandidates: number,
+): SigInfo[] {
+  let candidates: SigInfo[] = [];
+  for (const page of pages) {
+    let crossed = false;
+    for (const s of page) {
+      if (s.err || s.blockTime == null) continue;
+      if (s.blockTime < targetTime) {
+        crossed = true;
+        continue;
+      }
+      candidates.push(s);
+    }
+    candidates.sort((a, b) => (a.blockTime ?? 0) - (b.blockTime ?? 0));
+    if (candidates.length > maxCandidates) candidates = candidates.slice(0, maxCandidates);
+    if (crossed) break;
+  }
+  return candidates.slice(0, maxCandidates);
 }
 
 /** Pure: copier PnL from a confirmed entry/exit price. */
@@ -84,7 +116,6 @@ export async function fetchFillPrice(params: {
   conn: Connection;
   curvePda: PublicKey;
   mint: string;
-  anchorSig: string;
   targetTime: number;
   getTx: (sig: string) => Promise<any | null>;
   priceFromTx: (tx: any, mint: string) => number | null;
@@ -95,22 +126,53 @@ export async function fetchFillPrice(params: {
     conn,
     curvePda,
     mint,
-    anchorSig,
     targetTime,
     getTx,
     priceFromTx,
-    lookahead = 250,
-    maxCandidates = 6,
+    lookahead = 8000,
+    maxCandidates = 3,
   } = params;
 
-  const newer = await conn.getSignaturesForAddress(curvePda, {
-    until: anchorSig,
-    limit: lookahead,
-  });
-  const candidates = newer
-    .filter((s) => !s.err && s.blockTime != null && (s.blockTime ?? 0) >= targetTime)
-    .sort((a, b) => (a.blockTime ?? 0) - (b.blockTime ?? 0))
-    .slice(0, maxCandidates);
+  // Page backwards from the latest signature until we cross the target, so we
+  // get the signatures immediately AFTER the anchor, not the newest ones.
+  const pages: SigInfo[][] = [];
+  let before: string | undefined;
+  let crossedAny = false;
+  let reachedEnd = false;
+  const maxPages = Math.max(1, Math.ceil(lookahead / 1000));
+  for (let i = 0; i < maxPages; i++) {
+    const page = await conn.getSignaturesForAddress(curvePda, {
+      limit: 1000,
+      ...(before ? { before } : {}),
+    });
+    if (page.length === 0) {
+      reachedEnd = true;
+      break;
+    }
+    pages.push(page);
+    const crossed = page.some(
+      (s) => !s.err && s.blockTime != null && s.blockTime < targetTime,
+    );
+    if (crossed) {
+      crossedAny = true;
+      break;
+    }
+    before = page[page.length - 1].signature;
+    if (page.length < 1000) {
+      reachedEnd = true;
+      break;
+    }
+  }
+
+  // If we never reached the target range, the only candidates we have are far
+  // newer than T+latency: do NOT use them (that was the pagination bug).
+  if (!crossedAny && !reachedEnd) return null;
+
+  const candidates = selectCandidatesFromPages(
+    pages,
+    targetTime,
+    maxCandidates,
+  );
 
   for (const c of candidates) {
     const tx = await getTx(c.signature);

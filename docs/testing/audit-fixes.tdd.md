@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 99 tests, 99 pass, 0 fail
+- `npm test` → 102 tests, 102 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -145,6 +145,21 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 80 | pnlFromFills full close and proration | `test/event-fill.test.ts:pnlFromFills...` | PASS |
 | 81 | pnlFromFills rejects invalid inputs | `test/event-fill.test.ts:rejects invalid...` | PASS |
 | 82 | fees reduce PnL | `test/event-fill.test.ts:fees reduce PnL...` | PASS |
+
+## fetchFillPrice pagination fix (audit #23)
+- Bug: `getSignaturesForAddress(..., { until: anchor, limit: N })` returns the N NEWEST signatures, not the ones just after the anchor. On an active curve the "fill at T+latency" was actually priced far in the future, silently invalidating the confirmation.
+- Fix: page backwards from the latest (1000 per page) until a page crosses below the target time; keep the earliest signatures at/after the target (`selectCandidatesFromPages`). If the target range is never reached within the page cap, return `null` (no-fill) instead of a far-future price. `anchorSig` is no longer needed.
+- Confirmation rerun with the fix, 50 sampled: 36 usable, 14 no-fill, 18 exit fallback.
+  - fast model: **−0.2134 SOL (2/36 wins)**
+  - event model: **−0.1659 SOL (2/36 wins)**
+- Both models are negative on the same paired trades: the negative result survives the corrected pagination.
+- Residual: the FIFO sample size varies between runs (e.g. 123–140) because some batched `getTransaction` calls still fail under 429s; a dedicated RPC is needed for reproducible counts.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 83 | Pagination keeps the earliest at/after target, not the newest | `test/event-fill.test.ts:pagination keeps the earliest...` | PASS |
+| 84 | Pagination respects maxCandidates | `test/event-fill.test.ts:pagination respects maxCandidates` | PASS |
+| 85 | Pagination stops at the crossing page | `test/event-fill.test.ts:pagination ... stops at the crossing page` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
