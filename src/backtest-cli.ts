@@ -23,8 +23,8 @@ import { deriveAllTradesFromTx, deriveTradeFromBalances } from "./trade-balances
 import { realizeFifo } from "./fifo";
 import { fetchFillPrice, pnlFromFills } from "./event-fill";
 import {
-  splitTradesByMedian,
-  splitTradesByDays,
+  splitRealizationsByMedian,
+  splitRealizationsByDays,
   summarizeWindow,
   consistencyVerdict,
 } from "./temporal";
@@ -568,25 +568,20 @@ async function main() {
     }
 
     // ── Out-of-sample temporal split (leaderboard-selection-bias guard) ──────
+    // Split the FIFO REALIZATIONS by sell time, not raw trades: a buy before
+    // the boundary whose sell is after it must not turn that sell into the
+    // "first trade" of the newer window (which would drop the whole mint).
     if (splitEnabled) {
       const split =
         splitDays > 0
-          ? splitTradesByDays(
-              fifoTrades,
+          ? splitRealizationsByDays(
+              fifo.realizations,
               Math.floor(Date.now() / 1000),
               splitDays,
             )
-          : splitTradesByMedian(fifoTrades);
-      const olderFifo = realizeFifo(split.older, {
-        latencySeconds,
-        allocationLamports,
-      });
-      const newerFifo = realizeFifo(split.newer, {
-        latencySeconds,
-        allocationLamports,
-      });
-      const o = summarizeWindow(olderFifo.realizations);
-      const n = summarizeWindow(newerFifo.realizations);
+          : splitRealizationsByMedian(fifo.realizations);
+      const o = summarizeWindow(split.older);
+      const n = summarizeWindow(split.newer);
       const day = (t: number) =>
         new Date(t * 1000).toISOString().slice(0, 10);
       console.log(

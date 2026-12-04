@@ -6,41 +6,47 @@
  * window that selected it: a leaderboard winner can look good purely by the
  * chance that put it on the board (selection bias / data dredging).
  *
- * To test for a persistent edge, split the wallet's trades into two
- * non-overlapping windows and require the result to be positive in BOTH.
+ * IMPORTANT: the split must operate on FIFO *realizations* (by their sell time),
+ * not on raw trades. Splitting raw trades before pairing lets a buy before the
+ * boundary leave its sell as the "first trade" of the newer window; fifo.ts
+ * would then treat it as a pre-existing position and drop the whole mint —
+ * including complete round-trips that belong in the newer window. Splitting
+ * realizations by sellTime removes that failure mode by construction.
  */
 
-import type { FifoTrade } from "./fifo";
+import type { FifoRealization } from "./fifo";
 
 export interface TemporalSplit {
-  older: FifoTrade[];
-  newer: FifoTrade[];
-  boundary: number; // unix seconds
+  older: FifoRealization[];
+  newer: FifoRealization[];
+  boundary: number; // unix seconds (sell time)
   mode: "median" | "days";
 }
 
-/** Split into two chronological halves by the median trade timestamp. */
-export function splitTradesByMedian(trades: FifoTrade[]): TemporalSplit {
-  if (trades.length === 0) {
+/** Split realizations into two chronological halves by median sell time. */
+export function splitRealizationsByMedian(
+  realizations: FifoRealization[],
+): TemporalSplit {
+  if (realizations.length === 0) {
     return { older: [], newer: [], boundary: 0, mode: "median" };
   }
-  const times = trades.map((t) => t.blockTime).sort((a, b) => a - b);
+  const times = realizations.map((r) => r.sellTime).sort((a, b) => a - b);
   const boundary = times[Math.floor(times.length / 2)];
   return {
-    older: trades.filter((t) => t.blockTime < boundary),
-    newer: trades.filter((t) => t.blockTime >= boundary),
+    older: realizations.filter((r) => r.sellTime < boundary),
+    newer: realizations.filter((r) => r.sellTime >= boundary),
     boundary,
     mode: "median",
   };
 }
 
 /**
- * Two adjacent, non-overlapping windows of `days` each:
+ * Two adjacent, non-overlapping windows of `days` each, by sell time:
  *   older = [now - 2*days, now - days)
  *   newer = [now - days, now]
  */
-export function splitTradesByDays(
-  trades: FifoTrade[],
+export function splitRealizationsByDays(
+  realizations: FifoRealization[],
   nowSec: number,
   days: number,
 ): TemporalSplit {
@@ -48,11 +54,11 @@ export function splitTradesByDays(
   const recentStart = nowSec - span;
   const olderStart = nowSec - 2 * span;
   return {
-    older: trades.filter(
-      (t) => t.blockTime >= olderStart && t.blockTime < recentStart,
+    older: realizations.filter(
+      (r) => r.sellTime >= olderStart && r.sellTime < recentStart,
     ),
-    newer: trades.filter(
-      (t) => t.blockTime >= recentStart && t.blockTime <= nowSec,
+    newer: realizations.filter(
+      (r) => r.sellTime >= recentStart && r.sellTime <= nowSec,
     ),
     boundary: recentStart,
     mode: "days",

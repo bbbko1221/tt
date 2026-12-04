@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 116 tests, 116 pass, 0 fail
+- `npm test` → 118 tests, 118 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -201,6 +201,18 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 94 | Window stats (wins/losses/net/winRate) | `test/temporal.test.ts:summarizeWindow...` | PASS |
 | 95 | Verdict rejects too few / negative / accepts both positive | `test/temporal.test.ts:verdict ...` | PASS |
 | 96 | Page cache key + duplicate-call avoidance | `test/event-fill.test.ts:pageCacheKey / page cache...` | PASS |
+
+## Temporal split on realizations, not raw trades (audit #27)
+- Bug: splitting raw trades before FIFO let a buy before the boundary leave its sell as the "first trade" of the newer window; `fifo.ts` treats that as a pre-existing position and drops the whole mint, including complete round-trips that belong in the newer window.
+- Fix: run `realizeFifo` ONCE on the full history, then split the resulting realizations by `sellTime` (`splitRealizationsByMedian` / `splitRealizationsByDays`). This removes the failure mode by construction.
+- Regression test: buy @100→sell @1400 (crosses the boundary) plus complete round-trips @1200 and @1500. All 3 realizations exist; after splitting, older=[s2], newer=[s1,s3] — the later round-trip is NOT dropped.
+- Corrected AV7_ result at 3s: older 13 trades 69.2% net +0.0015 SOL; newer 13 trades 30.8% net -0.0015 SOL → **NOT CONFIRMED**. The corrected split is balanced (13/13) and shows the recent (leaderboard) window is the negative one — the opposite of the misleading 17/6 raw split.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 97 | Median split partitions realizations by sellTime | `test/temporal.test.ts:median split partitions realizations...` | PASS |
+| 98 | Boundary-crossing buy does not drop later round-trips | `test/temporal.test.ts:boundary-crossing buy...` | PASS |
+| 99 | First full-history trade is a sell => pre-existing | `test/temporal.test.ts:first full-history trade is a sell...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
