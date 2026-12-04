@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 102 tests, 102 pass, 0 fail
+- `npm test` → 107 tests, 107 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -160,6 +160,21 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 83 | Pagination keeps the earliest at/after target, not the newest | `test/event-fill.test.ts:pagination keeps the earliest...` | PASS |
 | 84 | Pagination respects maxCandidates | `test/event-fill.test.ts:pagination respects maxCandidates` | PASS |
 | 85 | Pagination stops at the crossing page | `test/event-fill.test.ts:pagination ... stops at the crossing page` | PASS |
+
+## pump.fun PnL leaderboard (audit #24)
+- Endpoint (verified): `GET https://frontend-api-v3.pump.fun/pnl-leaderboard?period=daily|weekly|monthly|all&sort=realized&limit=100&category=whole_wallet` (requires `Origin: https://pump.fun` + `Referer`).
+- Returns `{ entries: [{ rank, walletAddress, realizedPnlSol, buySpendSol, positionsCount, topPositions, username, xUsername, userId }] }`.
+- `src/leaderboard.ts`: `fetchPnlLeaderboard`, `isPumpPosition` (chainId 1399811149 or `…pump` mint), `filterPumpTraders`.
+- `src/leaderboard-cli.ts` + `npm run leaderboard:traders -- [--period …] [--pump-only]`: prints the board, saves it under `data/leaderboards/`, and lists the wallets for `profile:wallet` / `discover:executors`.
+- `--pump-only` is a PRE-FILTER: the board mixes perps/other-chain traders. Definitive copyability still requires the on-chain `TradeEvent.user` check.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 86 | pump position by chainId/mint suffix | `test/leaderboard.test.ts:pump position by chainId...` | PASS |
+| 87 | pump-only filtering | `test/leaderboard.test.ts:countPumpPositions and filter...` | PASS |
+| 88 | fetch URL/params + parsing | `test/leaderboard.test.ts:fetch builds the correct URL...` | PASS |
+| 89 | limit clamp + defaults | `test/leaderboard.test.ts:fetch clamps limit...` | PASS |
+| 90 | non-ok throws | `test/leaderboard.test.ts:fetch throws on non-ok` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
