@@ -226,6 +226,15 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
     - `649ot…`: 2/2 trades only (too few).
 - Reading: the weekly PnL leaderboard is a candidate source, not a profitability signal. After out-of-sample splitting, none of ranks 4-20 survived at 3s. A deeper `--wallet-sigs`, a different latency, or ranks beyond 20 remain to be tested.
 
+## Callout-page profiles: visible != copyable != measurable (audit #29)
+- `/callouts/leaderboard` renders the same PnL-board seed (rank/walletAddress/realizedPnlSol); the real callout API (`api.pump.fun/v1/callout-leaderboard`) requires an API key (401).
+- Two profiles spotted on that page:
+  - `runitbackghost` (`ApRnQN2H…`): `not-a-trader` (0 `TradeEvent.user`), only `DistributeFeeToHolders`; `discover:executors` finds 0 trade events in 300 sigs.
+  - `Ataberkkkk` (`6hcX7fVM…`): same — fee recipient, no executor found.
+- `GNK5…` (Jeff___86), earlier `copyable`: 28 balance-derived trades are **all multi-mint** (router/token→token) → 0 measurable FIFO realizations.
+- `AV7_` (measurable, single-mint): older +0.0015, newer −0.0015 → NOT CONFIRMED.
+- Reading: visibility/PnL/creator-fee status does not imply a measurable copy edge. The measurable single-mint subset (AIesh, gilldurn, Squidlikesluffy, clukz, Bankerzz, InsaneCutEcha) was all NOT CONFIRMED. The bottleneck is candidate selection, not the pipeline.
+
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
 |---|---|---|---|
