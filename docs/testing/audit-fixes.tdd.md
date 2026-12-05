@@ -249,6 +249,14 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 103 | CSV header + escaping | `test/candidates.test.ts:toCsv has header...` | PASS |
 | 104 | Entries without wallet skipped | `test/candidates.test.ts:skips entries...` | PASS |
 
+## User-supplied profile links (audit #31)
+- Input by hand (wallet or `pump.fun/profile/...` URL), one at a time — the CLIs already accept both.
+- `slingoor` (`5YRgr…`): `not-a-trader` — referrer/fee wallet.
+- `BSzpGGB3…`: `copyable` (70 trades, 15 mints). Backtest split at 3s: **9 realizations, 2W/7L, −0.0234 SOL**; older −0.0177, newer −0.0057 → NOT CONFIRMED. **250/265 balance-derived trades are multi-mint**, so only a small slice is measurable.
+- UUID `8267c7fe-…` → `J23qr98…`: copyable but only 1 trade as user; 0 measurable realizations (pre-existing mint).
+- Reading: the recurring structural blocker is multi-mint routing. A single-mint FIFO cannot measure router-based wallets, and the measurable slice has been negative in every case so far. Measuring them would require route-aware/multi-mint simulation (a larger change), not more candidates.
+- Workflow: a UI/Telegram bot can shell out to `profile:wallet <url>` then `backtest:creator <executor> 3 0.02 --wallet-sigs 300 --fast --split`; no bulk vetting.
+
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |
 |---|---|---|---|
