@@ -1,6 +1,16 @@
 import bs58 from "bs58";
-import { PublicKey } from "@solana/web3.js";
-import { connection, PUMP_PROGRAM, pollIntervalMs } from "./config";
+import { Connection, PublicKey } from "@solana/web3.js";
+import {
+	connection,
+	rpc,
+	PUMP_PROGRAM,
+	pollIntervalMs,
+	ENABLE_WS,
+	SOLANA_WS_URL,
+	COPY_TRADE_FALLBACK_POLL_MS,
+	WS_HEARTBEAT_MS,
+} from "./config";
+import { WsWatcher } from "./wsWatcher";
 import { fetchTransactionJson, RpcRateLimitError } from "./rpc";
 import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
@@ -22,6 +32,7 @@ export interface TrackedMint {
 
 let running = false;
 let timer: any = null;
+let wsWatcher: WsWatcher | null = null;
 const handlers: CopyTradeSignalHandler[] = [];
 const processedSignatures = new Set<string>();
 const MAX_PROCESSED_SIGNATURES = 20000;
@@ -99,9 +110,28 @@ export function startCopyTradeEngine(): boolean {
 		return false;
 	}
 	running = true;
+	const interval = ENABLE_WS ? COPY_TRADE_FALLBACK_POLL_MS : pollIntervalMs;
 	timer = setInterval(() => {
 		void pollMints();
-	}, pollIntervalMs);
+	}, interval);
+	if (ENABLE_WS) {
+		wsWatcher = new WsWatcher({
+			connection: new Connection(rpc, {
+				wsEndpoint: SOLANA_WS_URL,
+				commitment: "confirmed",
+			}),
+			getMints: getTrackedMints,
+			bondingCurvePda: (mint) => getBondingCurvePda(mint),
+			onSignature: ingestSignature,
+			onError: (e) =>
+				console.warn("[engine] WS error:", e?.message ?? e),
+			heartbeatMs: WS_HEARTBEAT_MS,
+		});
+		wsWatcher.start();
+		console.log(
+			`[engine] WebSocket detection enabled (fallback poll ${interval}ms).`,
+		);
+	}
 	// immediate first poll
 	void pollMints();
 	return true;
@@ -110,6 +140,10 @@ export function startCopyTradeEngine(): boolean {
 export function stopCopyTradeEngine(): void {
 	if (timer) clearInterval(timer);
 	timer = null;
+	if (wsWatcher) {
+		wsWatcher.stop();
+		wsWatcher = null;
+	}
 	running = false;
 	polling = false;
 }
@@ -374,6 +408,24 @@ async function processSignature(
 }
 
 // ---------------- pollMints ----------------
+/**
+ * Shared ingestion path for polling and WebSocket detections. Both funnel
+ * through the same dedupe + guard logic, so an overlapping notification and
+ * poll cannot double-emit.
+ */
+export async function ingestSignature(
+	mint: string,
+	creatorPubkey: string,
+	signature: string,
+): Promise<void> {
+	if (processedSignatures.has(signature) || inFlight.has(signature)) return;
+	const signals = await processSignature(mint, creatorPubkey, signature);
+	for (const signal of signals) {
+		pushSignal(signal);
+		for (const handler of handlers) handler(signal);
+	}
+}
+
 async function pollMints(): Promise<void> {
 	if (polling) return; // re-entrance guard
 	polling = true;
@@ -411,11 +463,7 @@ async function pollMints(): Promise<void> {
 				if (sig === cursor) break;
 				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
 				try {
-					const signals = await processSignature(mint, creatorPubkey, sig);
-					for (const signal of signals) {
-						pushSignal(signal);
-						for (const handler of handlers) handler(signal);
-					}
+					await ingestSignature(mint, creatorPubkey, sig);
 				} catch (e: any) {
 					if (e?.message === "TX_NOT_FOUND") {
 						allOk = false;

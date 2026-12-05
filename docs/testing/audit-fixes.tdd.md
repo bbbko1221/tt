@@ -340,10 +340,18 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - `buildBuyInstruction` refactored to share `buyKeys`.
 - Tests: CU order/values, exact-sol-in discriminator/layout, identical account list, token-amount discriminator (131 total).
 
+## WebSocket detection + watchdog (audit #34)
+- `src/wsWatcher.ts`: `onLogs` per tracked bonding-curve PDA, `refresh()` reconciles added/removed mints, heartbeat forces a resubscribe after `WS_HEARTBEAT_MS` of silence, and `scheduleReconnect()` uses `nextBackoffMs` (1s→2s→…→30s, capped).
+- `signalEngine.ingestSignature` is the single ingestion path for both polling and WS, so overlapping notifications dedupe on `processedSignatures`/`inFlight` and cannot double-emit.
+- `ENABLE_WS=true` starts the watcher and demotes polling to `COPY_TRADE_FALLBACK_POLL_MS` (default 15s). Default is `false` (polling unchanged).
+- Tests: backoff cap, subscribe/fire/unsubscribe, errored logs ignored, reconnect resubscribes (135 total).
+- Note: requires a WS-capable RPC (`SOLANA_WS_URL`); public endpoints often throttle subscriptions, and the fallback poll is the correctness backstop.
+
 ## Known gaps (updated)
 - No live on-chain test (budget: 0.6 SOL, no funded copiers).
 - `buy_exact_sol_in` has unit tests but no 1-lamport mainnet canary yet.
-- WebSocket detection removed (polling only); no reconnect watchdog.
+- WS watcher has unit tests only; no live WS endpoint test.
+- Single RPC endpoint (the WS watcher is the only new path); no pool/fallback on the web3 `Connection` path.
 - Single RPC endpoint; no pool/fallback on the web3 `Connection` path.
 - No dual-path send (Jito only); no RPC fallback.
 - Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.

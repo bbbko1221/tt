@@ -79,6 +79,17 @@ export const pollIntervalMs = Number(
   process.env.COPY_TRADE_POLL_INTERVAL_MS || 3000,
 );
 
+// WebSocket detection (falls back to polling when disabled or unavailable).
+export const ENABLE_WS = process.env.ENABLE_WS === "true";
+export const SOLANA_WS_URL =
+  process.env.SOLANA_WS_URL || rpc.replace(/^http/i, "ws");
+export const COPY_TRADE_FALLBACK_POLL_MS = Number(
+  process.env.COPY_TRADE_FALLBACK_POLL_MS || 15000,
+);
+export const WS_HEARTBEAT_MS = Number(
+  process.env.WS_HEARTBEAT_MS || 60000,
+);
+
 export const PORT = Number(process.env.PORT || 3000);
 
 // Jito tip accounts used for priority landing
