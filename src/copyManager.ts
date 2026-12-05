@@ -8,7 +8,10 @@ import {
 	COMPUTE_UNIT_LIMIT,
 	PRIORITY_FEE_MICROLAMPORTS,
 	BUY_MODE,
+	ENABLE_DUAL_PATH,
+	DUAL_PATH_SEND_TIMEOUT_MS,
 } from "./config";
+import { sendRawTransactionToPool } from "./rpc";
 import {
 	PublicKey,
 	VersionedTransaction,
@@ -220,9 +223,57 @@ async function confirmLanding(signature: string, timeoutMs = 12000): Promise<boo
 
 function rt(): CopyRuntime {
 	const o = getRuntimeOverride() ?? {};
+	const sendBundleImpl = o.sendBundle ?? sendBundle;
 	return {
 		connection: o.connection ?? connection,
-		sendBundle: o.sendBundle ?? sendBundle,
+		sendBundle: sendBundleImpl,
+		sendDualPath:
+			o.sendDualPath ??
+			(async (tx: any) => {
+				if (!ENABLE_DUAL_PATH) return sendBundleImpl([tx]);
+				// Same signed tx to both paths: identical signature, so at most one
+				// can land. First ACCEPT wins; each path is timeout-bounded so a
+				// hung sender cannot wedge the execution lock.
+				const withTimeout = <T>(p: Promise<T>, ms: number): Promise<T> =>
+					new Promise<T>((resolve, reject) => {
+						const t = setTimeout(
+							() => reject(new Error("send timeout")),
+							ms,
+						);
+						p.then(
+							(v) => {
+								clearTimeout(t);
+								resolve(v);
+							},
+							(e) => {
+								clearTimeout(t);
+								reject(e);
+							},
+						);
+					});
+				const jito = withTimeout(
+					Promise.resolve(sendBundleImpl([tx])),
+					DUAL_PATH_SEND_TIMEOUT_MS,
+				).then((ok) => {
+					if (!ok) throw new Error("jito rejected");
+					return true as const;
+				});
+				const rpc = withTimeout(
+					sendRawTransactionToPool(
+						Buffer.from(tx.serialize()).toString("base64"),
+					),
+					DUAL_PATH_SEND_TIMEOUT_MS,
+				).then((sig) => {
+					if (!sig) throw new Error("rpc rejected");
+					return true as const;
+				});
+				try {
+					await Promise.any([jito, rpc]);
+					return true;
+				} catch {
+					return false;
+				}
+			}),
 		confirmLanding: o.confirmLanding ?? confirmLanding,
 		now: o.now ?? Date.now,
 		sleep: o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))),
@@ -545,7 +596,7 @@ export async function executeCopyBuy(
 		return "executed";
 	}
 
-	const sent = await rt().sendBundle([tx]);
+	const sent = await rt().sendDualPath(tx);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await rt().confirmLanding(bs58.encode(tx.signatures[0]!));
@@ -822,7 +873,7 @@ export async function executeCopySell(
 		return "executed";
 	}
 
-	const sent = await rt().sendBundle([tx]);
+	const sent = await rt().sendDualPath(tx);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
 		landed = await rt().confirmLanding(bs58.encode(tx.signatures[0]!));

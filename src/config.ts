@@ -81,6 +81,11 @@ export const pollIntervalMs = Number(
 
 // WebSocket detection (falls back to polling when disabled or unavailable).
 export const ENABLE_WS = process.env.ENABLE_WS === "true";
+// Dual-path send: the SAME signed tx goes to Jito and the RPC pool (first wins).
+export const ENABLE_DUAL_PATH = process.env.ENABLE_DUAL_PATH === "true";
+export const DUAL_PATH_SEND_TIMEOUT_MS = Number(
+  process.env.DUAL_PATH_SEND_TIMEOUT_MS || 8000,
+);
 export const SOLANA_WS_URL =
   process.env.SOLANA_WS_URL || rpc.replace(/^http/i, "ws");
 export const COPY_TRADE_FALLBACK_POLL_MS = Number(

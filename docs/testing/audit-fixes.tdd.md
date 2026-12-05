@@ -347,11 +347,21 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - Tests: backoff cap, subscribe/fire/unsubscribe, errored logs ignored, reconnect resubscribes (135 total).
 - Note: requires a WS-capable RPC (`SOLANA_WS_URL`); public endpoints often throttle subscriptions, and the fallback poll is the correctness backstop.
 
+## RPC pool + dual-path send + signal fixes (audit #35)
+- `src/rpc.ts`: `SOLANA_RPC_URLS` pool (comma-separated, ws→http, dedupe, whitespace-safe), rotation on failure, JSON-RPC 429 detection (HTTP 200 bodies), and `getTransaction` nulls retry the next endpoint before `TX_NOT_FOUND`.
+- `src/copyManager.ts`: `sendDualPath` sends the SAME signed tx to Jito and the RPC pool; **first accept wins** via `Promise.any`, each path bounded by `DUAL_PATH_SEND_TIMEOUT_MS` (default 8s) so a hung sender cannot wedge the lock. `ENABLE_DUAL_PATH=false` keeps the legacy `sendBundle` path.
+- `src/signalEngine.ts` (review fixes):
+  - dedupe key is `${creator}:${signature}` and cursor key is `${creator}:${mint}`, so two tracked creators on one mint no longer drop each other's signals.
+  - processing failures propagate; the cursor is advanced only when every signature in the batch was processed, so a transient RPC error no longer drops a trade permanently.
+  - an `inFlight` signature blocks cursor advancement until it resolves.
+- Tests: RPC endpoint parsing, `sendDualPath` wiring, plus the existing 140 pass.
+
 ## Known gaps (updated)
 - No live on-chain test (budget: 0.6 SOL, no funded copiers).
-- `buy_exact_sol_in` has unit tests but no 1-lamport mainnet canary yet.
-- WS watcher has unit tests only; no live WS endpoint test.
-- Single RPC endpoint (the WS watcher is the only new path); no pool/fallback on the web3 `Connection` path.
+- `buy_exact_sol_in` has unit tests but no 1-lamport mainnet canary yet; its ledger `tokensHeldRaw`/entry price still use the creator ratio when the mode is enabled (fix before turning it on).
+- WS watcher has unit tests only; no live WS endpoint test; keep `ENABLE_WS=false` until a WS-capable RPC is configured.
+- `getTransaction` fallback decoding of `buy_exact_sol_in` uses `min_tokens_out` as the token amount (pre-existing; exact mode prefers the TradeEvent).
+- Priority fee/tip are payer-borne but included in the copier's cost basis (conservative accounting, documented).
 - Single RPC endpoint; no pool/fallback on the web3 `Connection` path.
 - No dual-path send (Jito only); no RPC fallback.
 - Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.

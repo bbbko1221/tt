@@ -6,6 +6,8 @@
 export interface CopyRuntime {
 	connection: any;
 	sendBundle: (txns: any[]) => Promise<boolean>;
+	/** Send one signed tx via Jito and/or the RPC pool (first accept wins). */
+	sendDualPath: (tx: any) => Promise<boolean>;
 	confirmLanding: (signature: string, timeoutMs?: number) => Promise<boolean>;
 	now: () => number;
 	sleep: (ms: number) => Promise<void>;

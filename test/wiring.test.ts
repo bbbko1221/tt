@@ -256,6 +256,28 @@ test("wiring: paper buy → revalue → sell accumulates realized PnL in the led
 	}
 });
 
+test("wiring: executeCopyBuy sends through sendDualPath", async () => {
+	const conn = fakeConnection(0);
+	const copier = makeCopier();
+	let dual = 0;
+	setRuntimeOverride({
+		connection: conn,
+		sendDualPath: async () => {
+			dual++;
+			return true;
+		},
+		confirmLanding: async () => true,
+	});
+	try {
+		const r = await executeCopyBuy(buySignal(1_000_000), copier, 1);
+		assert.equal(r, "executed");
+		assert.equal(dual, 1);
+	} finally {
+		setRuntimeOverride(null);
+		removeCopier(copier);
+	}
+});
+
 test("wiring: buy executes through a simulated connection", async () => {
 	const conn = fakeConnection(0);
 	const copier = makeCopier();

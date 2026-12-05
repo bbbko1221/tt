@@ -62,14 +62,25 @@ const MAX_SIGNAL_AGE_MS = 10_000;
 // Engine start time for filtering old sells on first poll
 let engineStartTime = 0;
 
+// Dedupe key: a signature can carry trades for several tracked creators, so a
+// per-mint or per-signature key would drop the second creator's signal.
+function sigKey(creatorPubkey: string, signature: string): string {
+	return `${creatorPubkey}:${signature}`;
+}
+// Cursor key: tracking is per (mint, creator); a per-mint cursor would let one
+// creator's poll skip the other creator's trades on the same mint.
+function cursorKey(mint: string, creatorPubkey: string): string {
+	return `${creatorPubkey}:${mint}`;
+}
+
 // Bounded dedupe set
-function markProcessed(signature: string): void {
-	processedSignatures.add(signature);
+function markProcessed(key: string): void {
+	processedSignatures.add(key);
 	if (processedSignatures.size > MAX_PROCESSED_SIGNATURES) {
 		const oldest = processedSignatures.values().next().value;
 		if (oldest) processedSignatures.delete(oldest);
 	}
-	inFlight.delete(signature);
+	inFlight.delete(key);
 }
 
 export function onCopyTradeSignal(handler: CopyTradeSignalHandler): () => void {
@@ -308,21 +319,22 @@ async function processSignature(
 	signature: string,
 ): Promise<TradeSignal[]> {
 	// Dedup: if already in flight or processed, skip
-	if (inFlight.has(signature) || processedSignatures.has(signature)) {
+	const key = sigKey(creatorPubkey, signature);
+	if (inFlight.has(key) || processedSignatures.has(key)) {
 		return [];
 	}
-	inFlight.add(signature);
+	inFlight.add(key);
 
 	try {
 		const tx = await fetchTransactionJson(signature);
 		if (!tx) {
-			inFlight.delete(signature);
+			inFlight.delete(key);
 			throw new Error("TX_NOT_FOUND");
 		}
 
 		// Check for failed transaction
 		if (tx.meta?.err) {
-			markProcessed(signature);
+			markProcessed(key);
 			return [];
 		}
 
@@ -344,7 +356,7 @@ async function processSignature(
 			// With a cursor, all sells are processed (dedup handles repeats).
 			if (side === "sell" && blockTime > 0 && engineStartTime > 0) {
 				const cursors = loadCursors();
-				const hasCursor = !!cursors[mint];
+				const hasCursor = !!cursors[cursorKey(mint, creatorPubkey)];
 				if (!hasCursor && blockTime < engineStartTime) {
 					console.log(`[signalEngine] Skipping old sell ${signature.slice(0, 10)} (before engine start, first poll).`);
 					return;
@@ -382,7 +394,7 @@ async function processSignature(
 			push(ev.isBuy ? "buy" : "sell", ev.tokenAmount, ev.solAmount, ev.blockTime);
 		}
 		if (out.length > 0) {
-			markProcessed(signature);
+			markProcessed(key);
 			return out;
 		}
 
@@ -395,15 +407,14 @@ async function processSignature(
 			push(decoded.side, decoded.tokenAmount, decoded.solAmount, tx.blockTime ?? 0);
 		}
 
-		markProcessed(signature);
+		markProcessed(key);
 		return out;
 	} catch (e: any) {
-		inFlight.delete(signature);
-		if (e instanceof RpcRateLimitError) {
-			throw e; // propagate for retry handling
-		}
+		inFlight.delete(key);
+		// Propagate failures so the poll cursor is NOT advanced past a signature
+		// that was never processed (it will be retried on the next poll).
 		console.warn(`[signalEngine] Error processing ${signature.slice(0, 10)}:`, e?.message ?? e);
-		return [];
+		throw e;
 	}
 }
 
@@ -418,7 +429,8 @@ export async function ingestSignature(
 	creatorPubkey: string,
 	signature: string,
 ): Promise<void> {
-	if (processedSignatures.has(signature) || inFlight.has(signature)) return;
+	const key = sigKey(creatorPubkey, signature);
+	if (processedSignatures.has(key) || inFlight.has(key)) return;
 	const signals = await processSignature(mint, creatorPubkey, signature);
 	for (const signal of signals) {
 		pushSignal(signal);
@@ -458,10 +470,17 @@ async function pollMints(): Promise<void> {
 
 			let rateLimited = false;
 			let allOk = true;
-			const cursor = cursors[mint];
+			const cursor = cursors[cursorKey(mint, creatorPubkey)];
 			for (const sig of signatures) {
 				if (sig === cursor) break;
-				if (processedSignatures.has(sig) || inFlight.has(sig)) continue;
+				const key = sigKey(creatorPubkey, sig);
+				if (processedSignatures.has(key)) continue;
+				// Still being processed (e.g. by the WS path): do not advance the
+				// cursor past it yet. If it fails, the next poll retries it.
+				if (inFlight.has(key)) {
+					allOk = false;
+					continue;
+				}
 				try {
 					await ingestSignature(mint, creatorPubkey, sig);
 				} catch (e: any) {
@@ -482,7 +501,7 @@ async function pollMints(): Promise<void> {
 			}
 			// Only advance cursor if all signatures were processed without failure
 			if (allOk && signatures.length > 0) {
-				cursors[mint] = signatures[0];
+				cursors[cursorKey(mint, creatorPubkey)] = signatures[0];
 				saveCursors(cursors);
 			}
 			if (rateLimited) break;
