@@ -90,9 +90,20 @@ export function generateCopierKeypair(): Keypair {
 }
 
 export function getCopierKeypairByPubkey(pubkey: string): Keypair | null {
-	const filePath = path.join(COPIER_KEYPAIR_DIR, `${pubkey}.json`);
-	if (!fs.existsSync(filePath)) return null;
-	const secretKey = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+	// Validate base58 and keep the resolved path inside the keypair directory.
+	// The pubkey is externally settable, so `../` must not escape.
+	let canonical: string;
+	try {
+		canonical = new PublicKey(pubkey).toBase58();
+	} catch {
+		return null;
+	}
+	const filePath = path.join(COPIER_KEYPAIR_DIR, `${canonical}.json`);
+	const base = path.resolve(COPIER_KEYPAIR_DIR);
+	const resolved = path.resolve(filePath);
+	if (!resolved.startsWith(base + path.sep)) return null;
+	if (!fs.existsSync(resolved)) return null;
+	const secretKey = JSON.parse(fs.readFileSync(resolved, "utf-8"));
 	return Keypair.fromSecretKey(new Uint8Array(secretKey));
 }
 

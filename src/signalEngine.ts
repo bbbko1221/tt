@@ -175,9 +175,10 @@ const INSTRUCTION_LAYOUT: {
 	[DISC.buy.toString("hex")]: { side: "buy", tokenOffset: 8, solOffset: 16 },
 	[DISC.buyV2.toString("hex")]: { side: "buy", tokenOffset: 8, solOffset: 16 },
 	[DISC.buyV3.toString("hex")]: { side: "buy", tokenOffset: 8, solOffset: 16 },
-	[DISC.buyExactSolIn.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
-	[DISC.buyExactQuoteInV2.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
-	[DISC.buyExactQuoteInV3.toString("hex")]: { side: "buy", tokenOffset: 16, solOffset: 8 },
+	// buy_exact_sol_in / buy_exact_quote_in carry min_tokens_out, not the actual
+	// token amount, and no SOL amount is attributable in the quote-in variants.
+	// They are intentionally absent: without a TradeEvent the signal is unsizable
+	// and must not be emitted with a floor as if it were the fill.
 	[DISC.sell.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },
 	[DISC.sellV2.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },
 	[DISC.sellV3.toString("hex")]: { side: "sell", tokenOffset: 8, solOffset: 16 },

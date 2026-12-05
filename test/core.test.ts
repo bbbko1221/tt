@@ -135,3 +135,13 @@ test("buy with missing blockTime or older than 10s is stale; fresh passes", () =
 	assert.equal(isBuyStale(now, now - 11_000), true);
 	assert.equal(isBuyStale(now, now - 2_000), false);
 });
+
+// 6. Lock hard age ceiling (a hung caller must not wedge the pair forever)
+test("lock: stale lock older than maxAgeMs is treated as free", async () => {
+	const locks = new LockSet(10);
+	assert.equal(locks.acquire("k"), true);
+	assert.equal(locks.has("k"), true);
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(locks.has("k"), false);
+	assert.equal(locks.acquire("k"), true);
+});

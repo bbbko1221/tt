@@ -6,13 +6,27 @@ export class LockSet {
 	private readonly locks = new Map<string, number>();
 	private readonly generations = new Map<string, number>();
 
+	/**
+	 * @param maxAgeMs hard ceiling for any lock. A caller that hangs (e.g. a
+	 * never-settling send) must not wedge a (copier, mint) pair forever. The
+	 * default is longer than a blockhash's lifetime (~60-90s).
+	 */
+	constructor(private readonly maxAgeMs = 180_000) {}
+
 	has(key: string): boolean {
-		return this.locks.has(key);
+		const at = this.locks.get(key);
+		if (at == null) return false;
+		if (Date.now() - at > this.maxAgeMs) {
+			this.locks.delete(key);
+			this.generations.delete(key);
+			return false;
+		}
+		return true;
 	}
 
 	/** Acquire a lock. Returns false if already held. */
 	acquire(key: string): boolean {
-		if (this.locks.has(key)) return false;
+		if (this.has(key)) return false;
 		this.locks.set(key, Date.now());
 		return true;
 	}

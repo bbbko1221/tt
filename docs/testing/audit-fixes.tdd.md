@@ -362,6 +362,17 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - WS watcher has unit tests only; no live WS endpoint test; keep `ENABLE_WS=false` until a WS-capable RPC is configured.
 - `getTransaction` fallback decoding of `buy_exact_sol_in` uses `min_tokens_out` as the token amount (pre-existing; exact mode prefers the TradeEvent).
 - Priority fee/tip are payer-borne but included in the copier's cost basis (conservative accounting, documented).
+
+## Safety fixes from review (audit #36)
+- `getCopierKeypairByPubkey` validates the pubkey as base58 and asserts the resolved path stays under `COPIER_KEYPAIR_DIR` (blocks `../` traversal from an externally settable pubkey).
+- `LockSet` now has a hard max age (default 180s): a hung caller cannot wedge a `(copier, mint)` pair forever.
+- `decodePumpInstruction` no longer decodes `buy_exact_sol_in` / `buy_exact_quote_in` fallbacks as if `min_tokens_out` were the token amount; without a TradeEvent they are unsizable and emit no signal.
+- Tests: lock max age (141 total).
+
+## Paper-trade target and runbook (mechanics, not profitability)
+- Target: **`AV7PjXHL5JXZ1YoYRoN9Dsstg1x2UciBupMCXcJP8gUz`** (AV7_). Copyable, single-mint, measurable; backtest is NOT CONFIRMED (older +0.0015, newer -0.0015). It is chosen only to exercise locks/entry/exit/auto-sell end-to-end — **not** as a validated edge.
+- Run: `PAPER_TRADE=true`, `COPY_TRADE_REQUIRE_MANUAL_APPROVAL=true`, `ENABLE_WS=false` (no dedicated WS RPC yet), allocation 0.02 SOL. Watch: detection→send latency, landing rate, double-buy/orphan checks, lock behavior under load.
+- Before any real money: a wallet that passes the temporal split in both windows (none yet), a 1-lamport `buy_exact_sol_in` canary, and a multi-day paper run with no double-buy/orphan incident.
 - Single RPC endpoint; no pool/fallback on the web3 `Connection` path.
 - No dual-path send (Jito only); no RPC fallback.
 - Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.
