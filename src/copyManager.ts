@@ -5,6 +5,9 @@ import {
 	payer,
 	JITO_TIP_LAMPORTS,
 	getRandomTipAccount,
+	COMPUTE_UNIT_LIMIT,
+	PRIORITY_FEE_MICROLAMPORTS,
+	BUY_MODE,
 } from "./config";
 import {
 	PublicKey,
@@ -32,8 +35,10 @@ import {
 	pickFeeRecipient,
 	pickBuybackFeeRecipient,
 	buildBuyInstruction,
+	buildBuyExactSolInInstruction,
 	buildSellInstruction,
 	buildAtaInstruction,
+	buildComputeBudgetInstructions,
 } from "./pumpIx";
 
 const COPIER_KEYPAIR_DIR = path.join(
@@ -62,7 +67,10 @@ const COPY_TRADE_FEE_BPS = BigInt(
  */
 function estimateEntryFees(lamportsSpent: bigint): bigint {
 	const pumpFee = (lamportsSpent * COPY_TRADE_FEE_BPS) / 10_000n;
-	return pumpFee + BigInt(JITO_TIP_LAMPORTS) + ATA_RENT_LAMPORTS;
+	const priorityFee = BigInt(
+		Math.ceil((COMPUTE_UNIT_LIMIT * PRIORITY_FEE_MICROLAMPORTS) / 1_000_000),
+	);
+	return pumpFee + BigInt(JITO_TIP_LAMPORTS) + priorityFee + ATA_RENT_LAMPORTS;
 }
 
 function saveCopierKeypair(keypair: Keypair): string {
@@ -438,27 +446,58 @@ export async function executeCopyBuy(
 	}
 
 	const global = await readPumpGlobal(conn);
-	const buyIx = buildBuyInstruction({
-		user: keypair.publicKey,
-		mint,
-		amount: tokenAmount,
-		maxSolCost,
-		feeRecipient: pickFeeRecipient(global, curve.isMayhemMode),
-		buybackFeeRecipient: pickBuybackFeeRecipient(global),
-		creator: curve.creator,
-		tokenProgram,
-	});
+	const feeRecipient = pickFeeRecipient(global, curve.isMayhemMode);
+	const buybackFeeRecipient = pickBuybackFeeRecipient(global);
+
+	let buyIx;
+	if (BUY_MODE === "exact_sol_in") {
+		// Deterministic SOL outlay: spend exactly the allocation and let the
+		// curve set the token output, floored by minTokensOut from the FRESH
+		// curve (not the stale creator ratio).
+		const expectedTokens =
+			curve.virtualQuoteReserves > 0n
+				? (allocation * curve.virtualTokenReserves) /
+					curve.virtualQuoteReserves
+				: tokenAmount;
+		const minTokensOut =
+			expectedTokens - (expectedTokens * SLIPPAGE_BPS) / 10_000n;
+		buyIx = buildBuyExactSolInInstruction({
+			user: keypair.publicKey,
+			mint,
+			spendableSolIn: allocation,
+			minTokensOut,
+			feeRecipient,
+			buybackFeeRecipient,
+			creator: curve.creator,
+			tokenProgram,
+		});
+	} else {
+		buyIx = buildBuyInstruction({
+			user: keypair.publicKey,
+			mint,
+			amount: tokenAmount,
+			maxSolCost,
+			feeRecipient,
+			buybackFeeRecipient,
+			creator: curve.creator,
+			tokenProgram,
+		});
+	}
 	const ataIdempotentIx = buildAtaInstruction(
 		keypair.publicKey,
 		mint,
 		tokenProgram,
 	);
+	const computeBudgetIxs = buildComputeBudgetInstructions({
+		unitLimit: COMPUTE_UNIT_LIMIT,
+		microLamports: PRIORITY_FEE_MICROLAMPORTS,
+	});
 
 	const { blockhash } = await conn.getLatestBlockhash();
 	const message = new TransactionMessage({
 		payerKey: payer.publicKey,
 		recentBlockhash: blockhash,
-		instructions: [ataIdempotentIx, buyIx, jitoTipInstruction()],
+		instructions: [...computeBudgetIxs, ataIdempotentIx, buyIx, jitoTipInstruction()],
 	}).compileToV0Message();
 	const tx = new VersionedTransaction(message);
 	tx.sign([payer, keypair]);
@@ -734,12 +773,16 @@ export async function executeCopySell(
 		creator: curve.creator,
 		tokenProgram,
 	});
+	const computeBudgetIxs = buildComputeBudgetInstructions({
+		unitLimit: COMPUTE_UNIT_LIMIT,
+		microLamports: PRIORITY_FEE_MICROLAMPORTS,
+	});
 
 	const { blockhash } = await conn.getLatestBlockhash();
 	const message = new TransactionMessage({
 		payerKey: payer.publicKey,
 		recentBlockhash: blockhash,
-		instructions: [sellIx, jitoTipInstruction()],
+		instructions: [...computeBudgetIxs, sellIx, jitoTipInstruction()],
 	}).compileToV0Message();
 	const tx = new VersionedTransaction(message);
 	tx.sign([payer, keypair]);

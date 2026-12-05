@@ -61,6 +61,20 @@ export const JITO_AUTH_KEYPAIR_PATH = process.env.AUTH_KEYPAIR_PATH || "./blocke
 
 export const JITO_TIP_LAMPORTS = Number(process.env.JITO_TIP_LAMPORTS || 100000);
 
+// Compute budget / priority fee. The fee paid to the leader is
+// ceil(COMPUTE_UNIT_LIMIT * PRIORITY_FEE_MICROLAMPORTS / 1e6) lamports.
+export const COMPUTE_UNIT_LIMIT = Number(
+  process.env.COMPUTE_UNIT_LIMIT || 200000,
+);
+export const PRIORITY_FEE_MICROLAMPORTS = Number(
+  process.env.PRIORITY_FEE_MICROLAMPORTS || 100000,
+);
+
+// Buy instruction mode: token-amount `buy` (default) or `buy_exact_sol_in`.
+export type BuyMode = "token_amount" | "exact_sol_in";
+export const BUY_MODE: BuyMode =
+  process.env.BUY_MODE === "exact_sol_in" ? "exact_sol_in" : "token_amount";
+
 export const pollIntervalMs = Number(
   process.env.COPY_TRADE_POLL_INTERVAL_MS || 3000,
 );

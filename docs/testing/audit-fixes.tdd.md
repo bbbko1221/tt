@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 123 tests, 123 pass, 0 fail
+- `npm test` → 131 tests, 131 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -333,9 +333,17 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 44 | collectWalletActivity aggregates signer/user/creator/instructions and skips non-pump txs | `test/wallet-profile.test.ts:aggregates signer/...` | PASS |
 | 45 | a wallet never appearing as user/creator is not copyable | `test/wallet-profile.test.ts:never appears...` | PASS |
 
-## Known gaps
-- No integration tests for `/approve` and `/execute` route status codes (helpers tested, call sites verified by code review, not supertest).
-- No live on-chain test (budget: 0.6 SOL, user has no funded copiers yet).
-- **Paper mode validates instruction construction only**: `PAPER_TRADE=true` builds the tx but does not call `simulateTransaction`. The `PositionLedger` exists but is not yet wired into `copyManager` execution flow. Wiring it would make paper mode track PnL, stop-loss, and exits.
-- Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.
+## Live execution hardening (audit #33)
+- ComputeBudget instructions (`setComputeUnitLimit` + `setComputeUnitPrice`) are now the FIRST instructions of every buy and sell tx. Env: `COMPUTE_UNIT_LIMIT` (default 200000), `PRIORITY_FEE_MICROLAMPORTS` (default 100000); leader fee = limit*price/1e6 lamports.
+- `estimateEntryFees` includes the priority fee in the PnL cost basis (20,000 lamports at defaults).
+- Added `buildBuyExactSolInInstruction` (discriminator `[56,252,116,8,158,223,205,95]`, args `spendable_sol_in`/`min_tokens_out`) sharing the exact account list with `buy`. Gated by `BUY_MODE=token_amount|exact_sol_in` (default token_amount); exact mode sizes `minTokensOut` from the fresh curve.
+- `buildBuyInstruction` refactored to share `buyKeys`.
+- Tests: CU order/values, exact-sol-in discriminator/layout, identical account list, token-amount discriminator (131 total).
+
+## Known gaps (updated)
+- No live on-chain test (budget: 0.6 SOL, no funded copiers).
+- `buy_exact_sol_in` has unit tests but no 1-lamport mainnet canary yet.
 - WebSocket detection removed (polling only); no reconnect watchdog.
+- Single RPC endpoint; no pool/fallback on the web3 `Connection` path.
+- No dual-path send (Jito only); no RPC fallback.
+- Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.

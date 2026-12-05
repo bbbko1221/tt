@@ -1,4 +1,5 @@
 import {
+	ComputeBudgetProgram,
 	Connection,
 	PublicKey,
 	SystemProgram,
@@ -251,6 +252,63 @@ export interface BuyInstructionParams {
 export function buildBuyInstruction(
 	p: BuyInstructionParams,
 ): TransactionInstruction {
+	const data = Buffer.concat([
+		DISC.buy,
+		u64(p.amount),
+		u64(p.maxSolCost),
+		Buffer.from([1]), // track_volume
+		Buffer.from([0]), // partial_fill
+	]);
+
+	return new TransactionInstruction({
+		programId: PUMP_PROGRAM,
+		keys: buyKeys(p),
+		data,
+	});
+}
+
+export interface BuyExactSolInParams {
+	user: PublicKey;
+	mint: PublicKey;
+	/** Exact lamports to spend on the curve. */
+	spendableSolIn: bigint;
+	/** Minimum tokens to receive (slippage floor). */
+	minTokensOut: bigint;
+	feeRecipient: PublicKey;
+	buybackFeeRecipient: PublicKey;
+	creator: PublicKey;
+	tokenProgram: PublicKey;
+}
+
+/**
+ * `buy_exact_sol_in(spendable_sol_in, min_tokens_out)`.
+ * Deterministic SOL outlay with variable token output; same account list as
+ * `buy`. Keeps sizing consistent with the ledger's token estimate.
+ */
+export function buildBuyExactSolInInstruction(
+	p: BuyExactSolInParams,
+): TransactionInstruction {
+	const data = Buffer.concat([
+		DISC.buyExactSolIn,
+		u64(p.spendableSolIn),
+		u64(p.minTokensOut),
+	]);
+
+	return new TransactionInstruction({
+		programId: PUMP_PROGRAM,
+		keys: buyKeys(p),
+		data,
+	});
+}
+
+function buyKeys(p: {
+	user: PublicKey;
+	mint: PublicKey;
+	feeRecipient: PublicKey;
+	buybackFeeRecipient: PublicKey;
+	creator: PublicKey;
+	tokenProgram: PublicKey;
+}): { pubkey: PublicKey; isSigner: boolean; isWritable: boolean }[] {
 	const bondingCurve = bondingCurvePda(p.mint);
 	const associatedBondingCurve = spl.getAssociatedTokenAddressSync(
 		p.mint,
@@ -265,71 +323,48 @@ export function buildBuyInstruction(
 		p.tokenProgram,
 	);
 
-	const data = Buffer.concat([
-		DISC.buy,
-		u64(p.amount),
-		u64(p.maxSolCost),
-		Buffer.from([1]), // track_volume
-		Buffer.from([0]), // partial_fill
-	]);
+	return [
+		{ pubkey: GLOBAL_PDA, isSigner: false, isWritable: false },
+		{ pubkey: p.feeRecipient, isSigner: false, isWritable: true },
+		{ pubkey: p.mint, isSigner: false, isWritable: false },
+		{ pubkey: bondingCurve, isSigner: false, isWritable: true },
+		{ pubkey: associatedBondingCurve, isSigner: false, isWritable: true },
+		{ pubkey: associatedUser, isSigner: false, isWritable: true },
+		{ pubkey: p.user, isSigner: true, isWritable: true },
+		{ pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+		{ pubkey: p.tokenProgram, isSigner: false, isWritable: false },
+		{ pubkey: creatorVaultPda(p.creator), isSigner: false, isWritable: true },
+		{ pubkey: EVENT_AUTHORITY_PDA, isSigner: false, isWritable: false },
+		{ pubkey: PUMP_PROGRAM, isSigner: false, isWritable: false },
+		{
+			pubkey: GLOBAL_VOLUME_ACCUMULATOR_PDA,
+			isSigner: false,
+			isWritable: false,
+		},
+		{
+			pubkey: userVolumeAccumulatorPda(p.user),
+			isSigner: false,
+			isWritable: true,
+		},
+		{ pubkey: FEE_CONFIG_PDA, isSigner: false, isWritable: false },
+		{ pubkey: PUMP_FEE_PROGRAM, isSigner: false, isWritable: false },
+		// Remaining accounts (must stay last, in this order).
+		{ pubkey: bondingCurveV2Pda(p.mint), isSigner: false, isWritable: false },
+		{ pubkey: p.buybackFeeRecipient, isSigner: false, isWritable: true },
+	];
+}
 
-	return new TransactionInstruction({
-		programId: PUMP_PROGRAM,
-		keys: [
-			{ pubkey: GLOBAL_PDA, isSigner: false, isWritable: false },
-			{ pubkey: p.feeRecipient, isSigner: false, isWritable: true },
-			{ pubkey: p.mint, isSigner: false, isWritable: false },
-			{ pubkey: bondingCurve, isSigner: false, isWritable: true },
-			{
-				pubkey: associatedBondingCurve,
-				isSigner: false,
-				isWritable: true,
-			},
-			{ pubkey: associatedUser, isSigner: false, isWritable: true },
-			{ pubkey: p.user, isSigner: true, isWritable: true },
-			{
-				pubkey: SystemProgram.programId,
-				isSigner: false,
-				isWritable: false,
-			},
-			{ pubkey: p.tokenProgram, isSigner: false, isWritable: false },
-			{
-				pubkey: creatorVaultPda(p.creator),
-				isSigner: false,
-				isWritable: true,
-			},
-			{
-				pubkey: EVENT_AUTHORITY_PDA,
-				isSigner: false,
-				isWritable: false,
-			},
-			{ pubkey: PUMP_PROGRAM, isSigner: false, isWritable: false },
-			{
-				pubkey: GLOBAL_VOLUME_ACCUMULATOR_PDA,
-				isSigner: false,
-				isWritable: false,
-			},
-			{
-				pubkey: userVolumeAccumulatorPda(p.user),
-				isSigner: false,
-				isWritable: true,
-			},
-			{ pubkey: FEE_CONFIG_PDA, isSigner: false, isWritable: false },
-			{ pubkey: PUMP_FEE_PROGRAM, isSigner: false, isWritable: false },
-			// Remaining accounts (must stay last, in this order).
-			{
-				pubkey: bondingCurveV2Pda(p.mint),
-				isSigner: false,
-				isWritable: false,
-			},
-			{
-				pubkey: p.buybackFeeRecipient,
-				isSigner: false,
-				isWritable: true,
-			},
-		],
-		data,
-	});
+/** ComputeBudget instructions; must be the first instructions in the message. */
+export function buildComputeBudgetInstructions(opts: {
+	unitLimit: number;
+	microLamports: number;
+}): TransactionInstruction[] {
+	return [
+		ComputeBudgetProgram.setComputeUnitLimit({ units: opts.unitLimit }),
+		ComputeBudgetProgram.setComputeUnitPrice({
+			microLamports: opts.microLamports,
+		}),
+	];
 }
 
 export interface SellInstructionParams {
