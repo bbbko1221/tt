@@ -12,7 +12,8 @@
 		"backtest:creator": "ts-node src/backtest-cli.ts",
 		"profile:wallet": "ts-node src/profile-cli.ts",
 		"discover:executors": "ts-node src/executors-cli.ts",
-		"leaderboard:traders": "ts-node src/leaderboard-cli.ts"
+		"leaderboard:traders": "ts-node src/leaderboard-cli.ts",
+		"scrape:candidates": "ts-node src/scrape-cli.ts"
 	},
 	"author": "kobolt",
 	"license": "ISC",

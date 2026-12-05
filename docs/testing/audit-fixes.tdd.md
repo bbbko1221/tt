@@ -34,7 +34,7 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 
 ## Commands actually run
 - `npx tsc --noEmit` → exit 0
-- `npm test` → 118 tests, 118 pass, 0 fail
+- `npm test` → 123 tests, 123 pass, 0 fail
 
 ## Critical fix: realized PnL cost basis (audit #16)
 - Bug: `recordSell` used `tokenGivenUpRaw * BigInt(Math.round(entryPrice))`. Real prices are ~1e-5 lamports per raw token, so `Math.round` returned 0 and the cost basis collapsed to ~0. Every real realized PnL was inflated (a losing trade showed as a win).
@@ -234,6 +234,20 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - `GNK5…` (Jeff___86), earlier `copyable`: 28 balance-derived trades are **all multi-mint** (router/token→token) → 0 measurable FIFO realizations.
 - `AV7_` (measurable, single-mint): older +0.0015, newer −0.0015 → NOT CONFIRMED.
 - Reading: visibility/PnL/creator-fee status does not imply a measurable copy edge. The measurable single-mint subset (AIesh, gilldurn, Squidlikesluffy, clukz, Bankerzz, InsaneCutEcha) was all NOT CONFIRMED. The bottleneck is candidate selection, not the pipeline.
+
+## Candidate scraper (audit #30)
+- `src/scrape-cli.ts` + `npm run scrape:candidates`: aggregates `/pnl-leaderboard` for period ∈ {daily,weekly,monthly,all} × sort ∈ {realized,unrealized} × category ∈ {whole_wallet,perps} (100 each) plus 6 rounds of `/pnl-leaderboard/follow-suggestions` (random daily sample).
+- `src/candidates.ts`: dedupe by wallet, merge sources, keep the highest-realized row, count pump positions, build a profile URL (userId preferred), emit JSON + CSV.
+- Result: **1,750 raw rows → 808 unique wallets, 473 pump-only**, 1.49 MB JSON + 809-line CSV under `data/candidates/`.
+- Caveat: `pumpPositions` is computed from `topPositions` (only 3 shown), so it is a WEAK pre-filter. The definitive check remains `profile:wallet` → `discover:executors` → `backtest:creator --split`.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 100 | Dedupe by wallet + merge sources | `test/candidates.test.ts:dedupes by wallet...` | PASS |
+| 101 | profileUrl prefers userId | `test/candidates.test.ts:profileUrl prefers userId` | PASS |
+| 102 | pumpPositions + pumpOnly | `test/candidates.test.ts:pumpPositions counted...` | PASS |
+| 103 | CSV header + escaping | `test/candidates.test.ts:toCsv has header...` | PASS |
+| 104 | Entries without wallet skipped | `test/candidates.test.ts:skips entries...` | PASS |
 
 ## Wiring & fixtures (audit #11)
 | # | Guarantee | Test | Result |

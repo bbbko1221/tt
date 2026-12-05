@@ -93,3 +93,27 @@ export async function fetchPnlLeaderboard(
   const json: any = await res.json();
   return Array.isArray(json?.entries) ? json.entries : [];
 }
+
+/** Random sample of the daily board (up to 25 rows per call). */
+export async function fetchFollowSuggestions(
+  opts: { limit?: number; fetchImpl?: typeof fetch } = {},
+): Promise<LeaderboardEntry[]> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 100);
+  const res = await doFetch(
+    `https://frontend-api-v3.pump.fun/pnl-leaderboard/follow-suggestions?limit=${limit}`,
+    {
+      headers: {
+        accept: "application/json",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        origin: "https://pump.fun",
+        referer: "https://pump.fun/leaderboard/traders",
+      },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`follow-suggestions ${res.status}: ${await res.text()}`);
+  }
+  const json: any = await res.json();
+  return Array.isArray(json?.entries) ? json.entries : [];
+}
