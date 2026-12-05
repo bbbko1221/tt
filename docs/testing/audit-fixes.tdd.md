@@ -373,6 +373,13 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 - Target: **`AV7PjXHL5JXZ1YoYRoN9Dsstg1x2UciBupMCXcJP8gUz`** (AV7_). Copyable, single-mint, measurable; backtest is NOT CONFIRMED (older +0.0015, newer -0.0015). It is chosen only to exercise locks/entry/exit/auto-sell end-to-end — **not** as a validated edge.
 - Run: `PAPER_TRADE=true`, `COPY_TRADE_REQUIRE_MANUAL_APPROVAL=true`, `ENABLE_WS=false` (no dedicated WS RPC yet), allocation 0.02 SOL. Watch: detection→send latency, landing rate, double-buy/orphan checks, lock behavior under load.
 - Before any real money: a wallet that passes the temporal split in both windows (none yet), a 1-lamport `buy_exact_sol_in` canary, and a multi-day paper run with no double-buy/orphan incident.
+
+## Per-trade latency log (audit #37)
+- `src/latency.ts`: `markDetected(signature, mode)` is called once a signature is first seen (poll or WS), and `recordSend({signature, mint, side})` is called just before the paper fill / sender in `executeCopyBuy`/`executeCopySell`.
+- Each record is appended to `data/latency.jsonl`: `{ ts, signature, mint, side, mode, detectedAt, sentAt, latencyMs }`.
+- `npm run latency:summary -- [--file …]` prints n / p50 / p95 / min / max per (mode, side).
+- Use it after the paper run to (a) decide whether `ENABLE_WS` is worth a dedicated endpoint and (b) re-test "stale at 10s" candidates at the latency actually achieved, not an assumed one.
+- Tests: poll/ws records, negative-latency clamp, unknown signature writes nothing (144 total).
 - Single RPC endpoint; no pool/fallback on the web3 `Connection` path.
 - No dual-path send (Jito only); no RPC fallback.
 - Deferred landing check (+30s) is fire-and-forget; no persistence across process restarts.

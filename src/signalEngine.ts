@@ -11,6 +11,7 @@ import {
 	WS_HEARTBEAT_MS,
 } from "./config";
 import { WsWatcher } from "./wsWatcher";
+import { markDetected, type DetectMode } from "./latency";
 import { fetchTransactionJson, RpcRateLimitError } from "./rpc";
 import { store, pushSignal } from "./store";
 import { TrackedCreator, TradeSignal } from "./types";
@@ -133,7 +134,8 @@ export function startCopyTradeEngine(): boolean {
 			}),
 			getMints: getTrackedMints,
 			bondingCurvePda: (mint) => getBondingCurvePda(mint),
-			onSignature: ingestSignature,
+			onSignature: (mint, creator, sig) =>
+				ingestSignature(mint, creator, sig, "ws"),
 			onError: (e) =>
 				console.warn("[engine] WS error:", e?.message ?? e),
 			heartbeatMs: WS_HEARTBEAT_MS,
@@ -429,9 +431,11 @@ export async function ingestSignature(
 	mint: string,
 	creatorPubkey: string,
 	signature: string,
+	mode: DetectMode = "poll",
 ): Promise<void> {
 	const key = sigKey(creatorPubkey, signature);
 	if (processedSignatures.has(key) || inFlight.has(key)) return;
+	markDetected(signature, mode);
 	const signals = await processSignature(mint, creatorPubkey, signature);
 	for (const signal of signals) {
 		pushSignal(signal);
@@ -483,7 +487,7 @@ async function pollMints(): Promise<void> {
 					continue;
 				}
 				try {
-					await ingestSignature(mint, creatorPubkey, sig);
+					await ingestSignature(mint, creatorPubkey, sig, "poll");
 				} catch (e: any) {
 					if (e?.message === "TX_NOT_FOUND") {
 						allOk = false;

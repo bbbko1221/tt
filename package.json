@@ -14,7 +14,8 @@
 		"discover:executors": "ts-node src/executors-cli.ts",
 		"leaderboard:traders": "ts-node src/leaderboard-cli.ts",
 		"scrape:candidates": "ts-node src/scrape-cli.ts",
-		"followers:candidates": "ts-node src/followers-cli.ts"
+		"followers:candidates": "ts-node src/followers-cli.ts",
+		"latency:summary": "ts-node src/latency-cli.ts"
 	},
 	"author": "kobolt",
 	"license": "ISC",

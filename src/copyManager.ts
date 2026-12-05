@@ -12,6 +12,7 @@ import {
 	DUAL_PATH_SEND_TIMEOUT_MS,
 } from "./config";
 import { sendRawTransactionToPool } from "./rpc";
+import { recordSend } from "./latency";
 import {
 	PublicKey,
 	VersionedTransaction,
@@ -604,9 +605,19 @@ export async function executeCopyBuy(
 			tokenAmount,
 			{ entryFeesLamports: estimateEntryFees(allocation) },
 		);
+		recordSend({
+			signature: signal.signature,
+			mint: signal.mint,
+			side: "buy",
+		});
 		return "executed";
 	}
 
+	recordSend({
+		signature: signal.signature,
+		mint: signal.mint,
+		side: "buy",
+	});
 	const sent = await rt().sendDualPath(tx);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
@@ -881,9 +892,19 @@ export async function executeCopySell(
 			netSolOut,
 			amountToSell,
 		);
+		recordSend({
+			signature: signal.signature,
+			mint: signal.mint,
+			side: "sell",
+		});
 		return "executed";
 	}
 
+	recordSend({
+		signature: signal.signature,
+		mint: signal.mint,
+		side: "sell",
+	});
 	const sent = await rt().sendDualPath(tx);
 	let landed = sent;
 	if (sent && process.env.PAPER_TRADE !== "true" && process.env.JITO_CONFIRM_LANDING !== "false") {
