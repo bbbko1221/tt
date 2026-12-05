@@ -249,6 +249,19 @@ Journeys derived during this TDD run from audit findings #1–#9 (user-supplied 
 | 103 | CSV header + escaping | `test/candidates.test.ts:toCsv has header...` | PASS |
 | 104 | Entries without wallet skipped | `test/candidates.test.ts:skips entries...` | PASS |
 
+## Follower-enriched candidates (audit #32)
+- `src/followers.ts` parses `serverUser.followers/following` from the profile HTML (the `/users/` API is 403 for non-partner clients). `src/followers-cli.ts` enriches the scraped candidates and writes `data/candidates/followers-<date>.{json,csv}` sorted by followers.
+- 473 pump-only candidates enriched. Top followers: Cupseyy 485,370; gr3gor14n 444,855; collectible 425,392; Schoen_xyz 411,466; jackduval 383,142; cap100x 382,200; MemeRetire 354,216; Limfork 344,409; notdecu 340,639; FerreWeb3 316,254.
+- Vetted the top 5 active accounts: Cupseyy, Schoen_xyz, Limfork = `not-a-trader` (fee recipients); cap100x = copyable but 1 trade; **MemeRetire = copyable (22 events, 8 mints) but 284/284 balance-derived trades are multi-mint → 0 measurable FIFO realizations**.
+- Reading: a high follower count often marks a creator/fee recipient; the active traders route through multi-mint swaps. The engine only executes/measures SOL↔token on a single pump curve, so these wallets are OUT OF SCOPE for the current pipeline — not merely under-sampled. Extending to multi-mint routing is an engine change, not a candidate-selection fix.
+
+| # | Guarantee | Test | Result |
+|---|---|---|---|
+| 105 | Parse escaped serverUser followers | `test/followers.test.ts:escaped serverUser` | PASS |
+| 106 | Parse plain payload | `test/followers.test.ts:plain payload` | PASS |
+| 107 | No follower field => null | `test/followers.test.ts:null when no follower` | PASS |
+| 108 | Null following => 0 | `test/followers.test.ts:null following` | PASS |
+
 ## User-supplied profile links (audit #31)
 - Input by hand (wallet or `pump.fun/profile/...` URL), one at a time — the CLIs already accept both.
 - `slingoor` (`5YRgr…`): `not-a-trader` — referrer/fee wallet.
